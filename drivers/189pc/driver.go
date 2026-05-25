@@ -29,8 +29,8 @@ type Cloud189PC struct {
 
 	tokenInfo *AppSessionResp
 
-	uploadThread int
-	downloadThread int
+	uploadThread     int
+	downloadThread   int
 	downloadPartSize int
 	preloadSize      int
 	preloadTrigger   int
@@ -236,10 +236,10 @@ func (y *Cloud189PC) Link(ctx context.Context, file model.Obj, args model.LinkAr
 		Header: http.Header{
 			"User-Agent": []string{base.UserAgent},
 		},
-		Concurrency: y.downloadThread,
-		PartSize:    y.downloadPartSize * 1024 * 1024,
-		PreloadSize:    y.preloadSize * 1024 * 1024,
-		PreloadTrigger: y.preloadTrigger,
+		Concurrency:     y.downloadThread,
+		PartSize:        y.downloadPartSize * 1024 * 1024,
+		PreloadSize:     y.preloadSize * 1024 * 1024,
+		PreloadTrigger:  y.preloadTrigger,
 		PreloadTailSize: y.preloadTailSize * 1024 * 1024,
 	}
 	/*
@@ -317,29 +317,35 @@ func (y *Cloud189PC) Rename(ctx context.Context, srcObj model.Obj, newName strin
 		queryParam["familyId"] = y.FamilyID
 	}
 
-	var newObj model.Obj
-	switch f := srcObj.(type) {
+	switch srcObj.(type) {
 	case *Cloud189File:
 		fullUrl += "/renameFile.action"
 		queryParam["fileId"] = srcObj.GetID()
 		queryParam["destFileName"] = newName
-		newObj = &Cloud189File{Icon: f.Icon} // 复用预览
 	case *Cloud189Folder:
 		fullUrl += "/renameFolder.action"
 		queryParam["folderId"] = srcObj.GetID()
 		queryParam["destFolderName"] = newName
-		newObj = &Cloud189Folder{}
 	default:
 		return nil, errs.NotSupport
 	}
-
+	var resp RenameResp
 	_, err := y.request(fullUrl, method, func(req *resty.Request) {
 		req.SetContext(ctx).SetQueryParams(queryParam)
-	}, nil, newObj, isFamily)
+	}, nil, resp, isFamily)
 	if err != nil {
+		if code, ok := resp.ResCode.(string); ok && code == "FileAlreadyExists" {
+			return nil, errs.ObjectAlreadyExists
+		}
 		return nil, err
 	}
-	return newObj, nil
+	switch f := srcObj.(type) {
+	case *Cloud189File:
+		return resp.toFile(f), nil
+	case *Cloud189Folder:
+		return resp.toFolder(), nil
+	}
+	return nil, errs.NotSupport
 }
 
 func (y *Cloud189PC) Copy(ctx context.Context, srcObj, dstDir model.Obj) error {
