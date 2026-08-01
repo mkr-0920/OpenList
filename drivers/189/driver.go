@@ -36,7 +36,7 @@ func (d *Cloud189) Init(ctx context.Context) error {
 	// 限制下载线程数
 	d.downloadThread, _ = strconv.Atoi(d.DownloadThread)
 	if d.downloadThread < 1 || d.downloadThread > 128 {
-		d.downloadThread, d.DownloadThread = 32, "32"
+		d.downloadThread, d.DownloadThread = 8, "8"
 	}
 	// 限制分片大小
 	d.downloadPartSize, _ = strconv.Atoi(d.DownloadPartSize)
