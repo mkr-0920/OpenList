@@ -158,8 +158,8 @@ func (d *QuarkOrUC) getTranscodingLink(file model.Obj) (*model.Link, error) {
 			return &model.Link{
 				URL:           info.VideoInfo.URL,
 				ContentLength: info.VideoInfo.Size,
-				Concurrency:   3,
-				PartSize:      10 * utils.MB,
+				Concurrency:   d.downloadThread,
+				PartSize:      d.downloadPartSize * utils.MB,
 			}, nil
 		}
 	}
