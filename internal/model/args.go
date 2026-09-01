@@ -37,6 +37,16 @@ type Link struct {
 	PartSize      int   `json:"part_size"`
 	ContentLength int64 `json:"content_length"` // 转码视频、缩略图
 
+	// WebDAV 播放时预取下一集头部使用:PreloadSize 为要预取的字节数(0=关闭),
+	// PreloadDuration 为要预取的播放时长秒数(0=按大小预取),优先于 PreloadSize,
+	// 但下一集缺少时长元数据时自动回退到 PreloadSize,
+	// PreloadTrigger 为触发预取的当前集播放进度百分比(0-99,0=立即),
+	// PreloadTailSize 为额外预取的尾部字节数(0=关闭,用于 moov/索引在文件尾的视频)
+	PreloadSize     int `json:"preload_size"`
+	PreloadDuration int `json:"preload_duration"`
+	PreloadTrigger  int `json:"preload_trigger"`
+	PreloadTailSize int `json:"preload_tail_size"`
+
 	utils.SyncClosers `json:"-"`
 	// 如果SyncClosers中的资源被关闭后Link将不可用，则此值应为 true
 	RequireReference bool `json:"-"`

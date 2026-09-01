@@ -75,6 +75,12 @@ type Thumb interface {
 	Thumb() string
 }
 
+// Duration is implemented by driver objects that can report a video's runtime
+// in seconds. It lets a preload be sized by playback time instead of bytes.
+type Duration interface {
+	Duration() int
+}
+
 type SetPath interface {
 	SetPath(path string)
 }
@@ -154,6 +160,22 @@ func GetThumb(obj Obj) (thumb string, ok bool) {
 		switch o := obj.(type) {
 		case Thumb:
 			return o.Thumb(), true
+		case ObjUnwrap:
+			obj = o.Unwrap()
+		default:
+			return
+		}
+	}
+}
+
+// GetDuration reports a video's runtime in seconds, unwrapping name-mapped and
+// otherwise wrapped objects on the way down. ok is false when the driver does
+// not carry the metadata.
+func GetDuration(obj Obj) (seconds int, ok bool) {
+	for {
+		switch o := obj.(type) {
+		case Duration:
+			return o.Duration(), true
 		case ObjUnwrap:
 			obj = o.Unwrap()
 		default:

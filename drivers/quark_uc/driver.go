@@ -22,10 +22,14 @@ import (
 type QuarkOrUC struct {
 	model.Storage
 	Addition
-	config driver.Config
-	conf   Conf
+	config           driver.Config
+	conf             Conf
 	downloadThread   int
 	downloadPartSize int
+	preloadSize      int
+	preloadDuration  int
+	preloadTrigger   int
+	preloadTailSize  int
 }
 
 func (d *QuarkOrUC) Config() driver.Config {
@@ -44,6 +48,37 @@ func (d *QuarkOrUC) Init(ctx context.Context) error {
 	d.downloadPartSize, _ = strconv.Atoi(d.DownloadPartSize)
 	if d.downloadPartSize < 1 || d.downloadPartSize > 64 {
 		d.downloadPartSize, d.DownloadPartSize = 10, "10"
+	}
+
+	if d.PreloadEnabled {
+		ps, _ := strconv.Atoi(d.PreloadSize)
+		if ps < 1 || ps > 256 {
+			ps, d.PreloadSize = 32, "32"
+		}
+		d.preloadSize = ps
+		// mode=size 时 preloadDuration 保持 0,预加载直接用 preloadSize;
+		// mode=duration 时按分钟折成秒,下一集拿不到时长仍会回退到 preloadSize。
+		d.preloadDuration = 0
+		if d.PreloadMode == "duration" {
+			pd, _ := strconv.Atoi(d.PreloadDuration)
+			if pd < 1 || pd > 60 {
+				pd, d.PreloadDuration = 10, "10"
+			}
+			d.preloadDuration = pd * 60
+		}
+		pt, _ := strconv.Atoi(d.PreloadTrigger)
+		if pt < 0 || pt > 99 {
+			pt, d.PreloadTrigger = 50, "50"
+		}
+		d.preloadTrigger = pt
+		pts, _ := strconv.Atoi(d.PreloadTailSize)
+		if pts < 0 || pts > 256 {
+			pts, d.PreloadTailSize = 0, "0"
+		}
+		d.preloadTailSize = pts
+	} else {
+		d.preloadSize = 0
+		d.preloadDuration = 0
 	}
 
 	_, err := d.request("/config", http.MethodGet, nil, nil)

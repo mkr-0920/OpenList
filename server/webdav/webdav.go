@@ -20,6 +20,7 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
 	"github.com/OpenListTeam/OpenList/v4/internal/net"
 	"github.com/OpenListTeam/OpenList/v4/internal/op"
+	"github.com/OpenListTeam/OpenList/v4/internal/preload"
 	"github.com/OpenListTeam/OpenList/v4/internal/setting"
 	"github.com/OpenListTeam/OpenList/v4/internal/stream"
 	"github.com/pkg/errors"
@@ -277,10 +278,13 @@ func (h *Handler) handleGetHeadPost(w http.ResponseWriter, r *http.Request) (sta
 	}
 	defer link.Close()
 
+	// 本集头部若已在预取缓存中则走内存、其余回源;同时按已下发字节数跟踪播放进度,到达阈值后异步预取下一集
+	proxyLink := preload.Wrap(r, link, reqPath, fi)
+
 	if storage.GetStorage().ProxyRange {
-		link = common.ProxyRange(ctx, link, fi.GetSize())
+		proxyLink = common.ProxyRange(ctx, proxyLink, fi.GetSize())
 	}
-	err = common.Proxy(w, r, link, fi)
+	err = common.Proxy(w, r, proxyLink, fi)
 	if err != nil {
 		if statusCode, ok := errs.UnwrapOrSelf(err).(net.HttpStatusCodeError); ok {
 			return int(statusCode), err

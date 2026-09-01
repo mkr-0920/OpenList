@@ -32,6 +32,9 @@ type Cloud189PC struct {
 	uploadThread int
 	downloadThread int
 	downloadPartSize int
+	preloadSize      int
+	preloadTrigger   int
+	preloadTailSize  int
 
 	familyTransferFolder    *Cloud189Folder
 	cleanFamilyTransferFile func()
@@ -88,6 +91,26 @@ func (y *Cloud189PC) Init(ctx context.Context) (err error) {
 	y.downloadPartSize, _ = strconv.Atoi(y.DownloadPartSize)
 	if y.downloadPartSize < 1 || y.downloadPartSize > 64 {
 		y.downloadPartSize, y.DownloadPartSize = 16, "16"
+	}
+	// 预加载(下一集头部)
+	if y.PreloadEnabled {
+		ps, _ := strconv.Atoi(y.PreloadSize)
+		if ps < 1 || ps > 256 {
+			ps, y.PreloadSize = 32, "32"
+		}
+		y.preloadSize = ps
+		pt, _ := strconv.Atoi(y.PreloadTrigger)
+		if pt < 0 || pt > 99 {
+			pt, y.PreloadTrigger = 50, "50"
+		}
+		y.preloadTrigger = pt
+		pts, _ := strconv.Atoi(y.PreloadTailSize)
+		if pts < 0 || pts > 256 {
+			pts, y.PreloadTailSize = 0, "0"
+		}
+		y.preloadTailSize = pts
+	} else {
+		y.preloadSize = 0
 	}
 
 	if y.ref == nil {
@@ -210,6 +233,9 @@ func (y *Cloud189PC) Link(ctx context.Context, file model.Obj, args model.LinkAr
 		},
 		Concurrency: y.downloadThread,
 		PartSize:    y.downloadPartSize * 1024 * 1024,
+		PreloadSize:    y.preloadSize * 1024 * 1024,
+		PreloadTrigger: y.preloadTrigger,
+		PreloadTailSize: y.preloadTailSize * 1024 * 1024,
 	}
 	/*
 		// 获取链接有效时常

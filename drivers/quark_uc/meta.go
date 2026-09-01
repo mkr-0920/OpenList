@@ -14,6 +14,12 @@ type Addition struct {
 	OnlyListVideoFile     bool   `json:"only_list_video_file" default:"false"`
 	DownloadThread        string `json:"download_thread" default:"3" help:"1<=thread<=32"`
 	DownloadPartSize      string `json:"download_part_size" default:"10" help:"Part size in MB, 1<=size<=64"`
+	PreloadEnabled        bool   `json:"preload_enabled" default:"false" help:"WebDAV播放时预取下一集头部(需本机代理)"`
+	PreloadMode           string `json:"preload_mode" type:"select" options:"size,duration" default:"size" help:"预取量的计算方式:size=固定大小; duration=按播放时长折算(需文件带时长元数据,取不到时自动回退到size)"`
+	PreloadSize           string `json:"preload_size" default:"32" help:"预取大小(MB),1<=size<=256。mode=size 时生效,也是 mode=duration 取不到时长时的回退值"`
+	PreloadDuration       string `json:"preload_duration" default:"10" help:"预取时长(分钟),1<=min<=60。仅 mode=duration 时生效,按全片平均码率折算为字节数"`
+	PreloadTrigger        string `json:"preload_trigger" default:"50" help:"当前集播放进度达此百分比后触发,0-99,0=立即"`
+	PreloadTailSize       string `json:"preload_tail_size" default:"0" help:"额外预取下一集尾部大小(MB),0=关(用于moov/索引在文件尾的视频)"`
 	AdditionVersion       int
 }
 

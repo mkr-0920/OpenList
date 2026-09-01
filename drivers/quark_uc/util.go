@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/md5"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"html"
@@ -110,6 +111,32 @@ func (d *QuarkOrUC) GetFiles(parent string) ([]model.Obj, error) {
 	return files, nil
 }
 
+var quarkMd5B64Normalizer = strings.NewReplacer("-", "+", "_", "/")
+
+// decodeQuarkMd5 归一化夸克 /file/download 返回的 md5 字段。
+// 观察到的形态：32 位十六进制，或 16 字节的 base64——后者可能用 url-safe
+// 字母表(-_)，也可能省略尾部 padding，故统一normalize后再解。
+// 无法识别时返回空串，调用方会退回到本地计算。
+func decodeQuarkMd5(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	if len(s) == utils.MD5.Width {
+		if _, err := hex.DecodeString(s); err == nil {
+			return strings.ToLower(s)
+		}
+	}
+	b64 := quarkMd5B64Normalizer.Replace(s)
+	if pad := len(b64) % 4; pad != 0 {
+		b64 += strings.Repeat("=", 4-pad)
+	}
+	if b, err := base64.StdEncoding.DecodeString(b64); err == nil && len(b) == md5.Size {
+		return hex.EncodeToString(b)
+	}
+	return ""
+}
+
 func (d *QuarkOrUC) getDownloadLink(file model.Obj) (*model.Link, error) {
 	data := base.Json{
 		"fids": []string{file.GetID()},
@@ -123,6 +150,15 @@ func (d *QuarkOrUC) getDownloadLink(file model.Obj) (*model.Link, error) {
 	if err != nil {
 		return nil, err
 	}
+	if len(resp.Data) == 0 {
+		return nil, errors.New("no download link found")
+	}
+
+	// /file/download 会返回 md5，而列表接口 /file/sort 不会。回填到 File 上，
+	// 跨网盘复制时目标驱动即可直接拿到 hash 做秒传，省掉一次全量下载。
+	if f, ok := file.(*File); ok && f.md5 == "" {
+		f.md5 = decodeQuarkMd5(resp.Data[0].Md5)
+	}
 
 	return &model.Link{
 		URL: resp.Data[0].DownloadUrl,
@@ -131,8 +167,12 @@ func (d *QuarkOrUC) getDownloadLink(file model.Obj) (*model.Link, error) {
 			"Referer":    []string{d.conf.referer},
 			"User-Agent": []string{ua},
 		},
-		Concurrency: d.downloadThread,
-		PartSize:    d.downloadPartSize * utils.MB,
+		Concurrency:     d.downloadThread,
+		PartSize:        d.downloadPartSize * utils.MB,
+		PreloadSize:     d.preloadSize * utils.MB,
+		PreloadDuration: d.preloadDuration,
+		PreloadTrigger:  d.preloadTrigger,
+		PreloadTailSize: d.preloadTailSize * utils.MB,
 	}, nil
 }
 
@@ -156,10 +196,14 @@ func (d *QuarkOrUC) getTranscodingLink(file model.Obj) (*model.Link, error) {
 	for _, info := range resp.Data.VideoList {
 		if info.VideoInfo.URL != "" {
 			return &model.Link{
-				URL:           info.VideoInfo.URL,
-				ContentLength: info.VideoInfo.Size,
-				Concurrency:   d.downloadThread,
-				PartSize:      d.downloadPartSize * utils.MB,
+				URL:             info.VideoInfo.URL,
+				ContentLength:   info.VideoInfo.Size,
+				Concurrency:     d.downloadThread,
+				PartSize:        d.downloadPartSize * utils.MB,
+				PreloadSize:     d.preloadSize * utils.MB,
+				PreloadDuration: d.preloadDuration,
+				PreloadTrigger:  d.preloadTrigger,
+				PreloadTailSize: d.preloadTailSize * utils.MB,
 			}, nil
 		}
 	}

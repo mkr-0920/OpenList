@@ -34,7 +34,9 @@ type File struct {
 	// IncludeItems int    `json:"include_items,omitempty"`
 	// RiskType     int    `json:"risk_type"`
 	// BackupSign   int    `json:"backup_sign"`
-	// Duration     int    `json:"duration"`
+	// RawDuration 是 /file/sort 对视频文件返回的时长。单位按秒处理 —— 若实测为
+	// 毫秒，只需改 Duration() 的换算，调用方无需改动。
+	RawDuration int `json:"duration"`
 	// FileSource   string `json:"file_source"`
 	File      bool  `json:"file"`
 	CreatedAt int64 `json:"created_at"`
@@ -42,6 +44,10 @@ type File struct {
 	// PrivateExtra struct {} `json:"_private_extra"`
 	// ObjCategory string `json:"obj_category,omitempty"`
 	// Thumbnail string `json:"thumbnail,omitempty"`
+
+	// md5 不在 /file/sort 的响应里，由 getDownloadLink 从 /file/download 回填，
+	// 供跨网盘复制时的秒传探测使用。
+	md5 string
 }
 
 func fileToObj(f File) *model.Object {
@@ -76,7 +82,10 @@ func (f *File) IsDir() bool {
 }
 
 func (f *File) GetHash() utils.HashInfo {
-	return utils.HashInfo{}
+	if f.md5 == "" {
+		return utils.HashInfo{}
+	}
+	return utils.NewHashInfo(utils.MD5, f.md5)
 }
 
 func (f *File) GetID() string {
@@ -85,6 +94,12 @@ func (f *File) GetID() string {
 
 func (f *File) GetPath() string {
 	return ""
+}
+
+// Duration 返回视频时长(秒),实现 model.Duration,供预加载按播放时长折算字节数。
+// 非视频文件或夸克未返回该字段时为 0。
+func (f *File) Duration() int {
+	return f.RawDuration
 }
 
 type SortResp struct {
@@ -118,7 +133,7 @@ type DownResp struct {
 		// NameSpace    int    `json:"name_space"`
 		// Thumbnail    string `json:"thumbnail"`
 		DownloadUrl string `json:"download_url"`
-		//Md5          string `json:"md5"`
+		Md5         string `json:"md5"`
 		//RiskType     int    `json:"risk_type"`
 		//RangeSize    int    `json:"range_size"`
 		//BackupSign   int    `json:"backup_sign"`
