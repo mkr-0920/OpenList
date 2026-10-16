@@ -32,3 +32,9 @@ output/
 /!public/dist/README.md
 
 .VSCodeCounter
+
+openlist.jks
+keystore_base64_demo.txt
+
+openlist_linux_amd64
+openlist_linux_arm64

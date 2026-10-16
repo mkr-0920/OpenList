@@ -116,16 +116,40 @@ func (t *Time) UnmarshalXML(e *xml.Decoder, ee xml.StartElement) error {
 }
 func (t *Time) Unmarshal(b []byte) error {
 	bs := strings.Trim(string(b), "\"")
+	if bs == "" {
+		*t = Time(time.Time{})
+		return nil
+	}
+	// 兼容 Unicode 窄空格、逗号以及多余空白
+	bs = strings.ReplaceAll(bs, " ", " ")
+	bs = strings.ReplaceAll(bs, " ", " ")
+	bs = strings.ReplaceAll(bs, ",", " ")
+	bs = strings.Join(strings.Fields(bs), " ")
+
 	var v time.Time
 	var err error
-	for _, f := range []string{"2006-01-02 15:04:05 -07", "Jan 2, 2006 15:04:05 PM -07"} {
+	formats := []string{
+		"2006-01-02 15:04:05 -07",
+		"2006-01-02 15:04:05",
+		"Jan 2 2006 15:04:05 PM -07",
+		"Jan 2 2006 03:04:05 PM -07",
+		"Jan 2 2006 3:04:05 PM -07",
+		"Jan 2 2006 15:04:05 -07",
+		"Jan 02 2006 15:04:05 PM -07",
+		"Jan 02 2006 03:04:05 PM -07",
+	}
+	for _, f := range formats {
 		v, err = time.ParseInLocation(f, bs+" +08", time.Local)
+		if err == nil {
+			break
+		}
+		v, err = time.ParseInLocation(f, bs, time.Local)
 		if err == nil {
 			break
 		}
 	}
 	*t = Time(v)
-	return err
+	return nil // 宽容处理：时间解析即使失败也不阻断文件上传等关键主流程
 }
 
 type String string
