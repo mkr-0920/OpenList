@@ -210,45 +210,6 @@ func ServeHTTP(w http.ResponseWriter, r *http.Request, name string, modTime time
 	}
 	return nil
 }
-<<<<<<< HEAD
-=======
-
-func copyRange(ctx context.Context, dst io.Writer, rangeReader model.RangeReaderIF, requested http_range.Range) (err error) {
-	reader, err := openRange(ctx, rangeReader, requested)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		err = closeWithError(err, reader)
-	}()
-	_, err = utils.CopyWithBufferN(dst, reader, requested.Length)
-	return err
-}
-
-func openRange(ctx context.Context, rangeReader model.RangeReaderIF, requested http_range.Range) (io.ReadCloser, error) {
-	reader, err := rangeReader.RangeRead(ctx, requested)
-	if err != nil {
-		if reader != nil {
-			err = closeWithError(err, reader)
-		}
-		return nil, err
-	}
-	if reader == nil {
-		return nil, errors.New("range reader returned a nil body")
-	}
-	return reader, nil
-}
-
-func closeWithError(err error, closer io.Closer) error {
-	closeErr := closer.Close()
-	if err == nil {
-		return closeErr
-	}
-	if closeErr == nil {
-		return err
-	}
-	return stderrors.Join(err, closeErr)
-}
 
 // unsafeProxyHeaders are never forwarded from the client request to the
 // upstream storage, regardless of the proxy_ignore_headers setting. They either
@@ -277,8 +238,6 @@ var unsafeProxyHeaders = map[string]struct{}{
 	"x-real-ip":           {},
 }
 
-
->>>>>>> ea10624f (fix: harden request handling for files, search, proxy and SSO)
 func ProcessHeader(origin, override http.Header) http.Header {
 	result := http.Header{}
 	// client header
