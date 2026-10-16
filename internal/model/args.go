@@ -61,6 +61,10 @@ func (l *Link) Clone() *Link {
 		Concurrency:      l.Concurrency,
 		PartSize:         l.PartSize,
 		ContentLength:    l.ContentLength,
+		PreloadSize:      l.PreloadSize,
+		PreloadDuration:  l.PreloadDuration,
+		PreloadTrigger:   l.PreloadTrigger,
+		PreloadTailSize:  l.PreloadTailSize,
 		SyncClosers:      utils.NewSyncClosers(l),
 		RequireReference: l.RequireReference,
 	}
