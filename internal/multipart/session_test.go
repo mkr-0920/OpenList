@@ -26,7 +26,27 @@ func setupSessionTest(t *testing.T) *Manager {
 	oldConf := conf.Conf
 	conf.Conf = conf.DefaultConfig(t.TempDir())
 	t.Cleanup(func() { conf.Conf = oldConf })
-	return &Manager{byID: make(map[string]*Session), byKey: make(map[string]string)}
+	m := &Manager{byID: make(map[string]*Session), byKey: make(map[string]string)}
+	t.Cleanup(func() {
+		m.mu.Lock()
+		sessions := make([]*Session, 0, len(m.byID))
+		for _, s := range m.byID {
+			sessions = append(sessions, s)
+		}
+		m.mu.Unlock()
+		for _, s := range sessions {
+			m.terminate(s, errAborted)
+			s.mu.Lock()
+			done := s.done
+			s.mu.Unlock()
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				t.Error("upload pipeline did not stop during cleanup")
+			}
+		}
+	})
+	return m
 }
 
 func stubPut(t *testing.T, fn func(ctx context.Context, dst string, fs *stream.FileStream, up driver.UpdateProgress) error) {

@@ -3,12 +3,29 @@ package net
 import (
 	"net/http"
 	"net/url"
+	"os"
+	"os/exec"
+	"runtime"
 	"testing"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
 )
 
 func TestNewOSSClientUsesEnvironmentHTTPSProxy(t *testing.T) {
+	// ProxyFromEnvironment caches the environment on its first call. Isolate
+	// this check from requests made by other tests in this package.
+	if os.Getenv("OPENLIST_OSS_PROXY_TEST") != "1" {
+		executable, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(executable, "-test.run=^TestNewOSSClientUsesEnvironmentHTTPSProxy$")
+		cmd.Env = append(os.Environ(), "OPENLIST_OSS_PROXY_TEST=1")
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("isolated proxy check failed: %v\n%s", err, output)
+		}
+		return
+	}
 	oldConf := conf.Conf
 	conf.Conf = conf.DefaultConfig("data")
 	defer func() {
@@ -16,11 +33,13 @@ func TestNewOSSClientUsesEnvironmentHTTPSProxy(t *testing.T) {
 	}()
 
 	t.Setenv("HTTP_PROXY", "")
-	t.Setenv("http_proxy", "")
 	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:7890")
-	t.Setenv("https_proxy", "")
 	t.Setenv("NO_PROXY", "")
-	t.Setenv("no_proxy", "")
+	if runtime.GOOS != "windows" {
+		t.Setenv("http_proxy", "")
+		t.Setenv("https_proxy", "")
+		t.Setenv("no_proxy", "")
+	}
 
 	client, err := NewOSSClient("https://oss-cn-hangzhou.aliyuncs.com", "test-access-key", "test-access-secret")
 	if err != nil {
