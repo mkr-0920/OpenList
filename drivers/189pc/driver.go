@@ -114,6 +114,7 @@ func (y *Cloud189PC) Init(ctx context.Context) (err error) {
 		y.preloadSize = 0
 	}
 
+	y.discardChangedPasswordLogin()
 	if y.ref == nil {
 		// 初始化请求客户端
 		if y.client == nil {
@@ -124,7 +125,11 @@ func (y *Cloud189PC) Init(ctx context.Context) (err error) {
 		}
 
 		// 先尝试用Token刷新，之后尝试登陆
-		if y.Addition.AccessToken != "" {
+		if y.loginParam != nil {
+			if err = y.login(ctx); err != nil {
+				return err
+			}
+		} else if y.Addition.AccessToken != "" {
 			y.tokenInfo = &AppSessionResp{AccessToken: y.Addition.AccessToken, RefreshToken: y.Addition.RefreshToken}
 			if err = y.refreshSession(); err != nil {
 				return err
@@ -135,7 +140,7 @@ func (y *Cloud189PC) Init(ctx context.Context) (err error) {
 				return err
 			}
 		} else {
-			if err = y.login(); err != nil {
+			if err = y.login(ctx); err != nil {
 				return err
 			}
 		}

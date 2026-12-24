@@ -1,13 +1,13 @@
 package _189pc
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/xml"
 	"fmt"
 	"hash"
+	"html"
 	"io"
 	"net/http"
 	"net/http/cookiejar"
@@ -26,7 +26,6 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
 	"github.com/OpenListTeam/OpenList/v4/internal/op"
-	"github.com/OpenListTeam/OpenList/v4/internal/setting"
 	"github.com/OpenListTeam/OpenList/v4/internal/stream"
 	"github.com/OpenListTeam/OpenList/v4/pkg/errgroup"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
@@ -298,14 +297,15 @@ func (y *Cloud189PC) findFileByName(ctx context.Context, searchName string, fold
 	}
 }
 
-func (y *Cloud189PC) login() error {
+func (y *Cloud189PC) login(ctx context.Context) error {
+	y.discardChangedPasswordLogin()
 	if y.LoginType == "qrcode" {
 		return y.loginByQRCode()
 	}
 	if y.Username == "" || y.Password == "" {
 		return errors.New("please fill in the username and password, or provide an access token / refresh token")
 	}
-	return y.loginByPassword()
+	return y.loginByPassword(ctx)
 }
 
 // 设备指纹，为空时生成并保存，服务端以此识别是否为同一台设备
@@ -368,42 +368,48 @@ func (y *Cloud189PC) saveDeviceID(res *resty.Response) {
 	}
 }
 
-func (y *Cloud189PC) loginByPassword() (err error) {
-	// 初始化登陆所需参数
-	if y.loginParam == nil {
-		if err = y.initLoginParam(); err != nil {
-			// 验证码也通过错误返回
-			return err
-		}
-	}
-	// 设备二次校验必须复用同一套登陆参数，此时不能销毁也不能重新初始化
-	keepLoginParam := false
+func (y *Cloud189PC) loginByPassword(ctx context.Context) (err error) {
 	defer func() {
-		// 销毁验证码
 		y.VCode = ""
-		if keepLoginParam {
-			y.Status = err.Error()
-			op.MustSaveDriverStorage(y)
-			return
+		if err == nil || (y.loginParam != nil && !y.loginParam.captchaPending && y.loginParam.SecondAuthMobile == "") {
+			y.loginParam = nil
 		}
-		// 销毁登陆参数
-		y.loginParam = nil
-		// 遇到错误，重新加载登陆参数(刷新验证码)
 		if err != nil {
-			if y.NoUseOcr {
-				if err1 := y.initLoginParam(); err1 != nil {
-					err = fmt.Errorf("err1: %s \nerr2: %s", err, err1)
-				}
-			}
-
 			y.Status = err.Error()
 			op.MustSaveDriverStorage(y)
 		}
 	}()
 
+	if y.loginParam == nil {
+		// A code from a previous session cannot answer a newly issued image.
+		y.VCode = ""
+		if err = y.initLoginParam(ctx); err != nil {
+			return err
+		}
+	}
+
 	param := y.loginParam
+	if param.SecondAuthMobile != "" {
+		// The password and any CAPTCHA have already been accepted.
+		return y.secondDeviceAuth("")
+	}
+	code := strings.TrimSpace(y.VCode)
+	if param.captchaPending {
+		if param.captchaPrompt == "" {
+			return y.requestPasswordCaptcha(ctx, false)
+		}
+		if code == "" {
+			return errors.New(param.captchaPrompt)
+		}
+		// Once sent, this answer and image cannot be used for a later attempt.
+		param.captchaPrompt = ""
+	}
+	y.VCode = ""
+
 	var loginresp LoginResp
 	res, err := y.client.R().
+		SetContext(ctx).
+		AddRetryCondition(func(*resty.Response, error) bool { return false }).
 		ForceContentType("application/json;charset=UTF-8").SetResult(&loginresp).
 		SetHeaders(y.loginHeaders(param.BaseLoginParam)).
 		SetFormData(map[string]string{
@@ -415,7 +421,7 @@ func (y *Cloud189PC) loginByPassword() (err error) {
 			"userName":     param.RsaUsername,
 			"password":     param.RsaPassword,
 			"epd":          param.RsaPassword,
-			"validateCode": y.VCode,
+			"validateCode": code,
 			"captchaToken": param.CaptchaToken,
 			"returnUrl":    RETURN_URL,
 			// "mailSuffix":   "@189.cn",
@@ -430,15 +436,22 @@ func (y *Cloud189PC) loginByPassword() (err error) {
 	if err != nil {
 		return err
 	}
+	if !res.IsSuccess() {
+		return fmt.Errorf("189 Cloud password login failed (HTTP %d)", res.StatusCode())
+	}
 	y.saveDeviceID(res)
+	param.settings = y.passwordLoginSettings()
 
 	// 设备二次校验：服务端要求短信验证，保留登陆参数并引导填写短信验证码
 	if loginresp.Result == SecondDeviceAuthResult {
-		err = y.secondDeviceAuth(loginresp.Mobile)
-		// 校验未完成时保留登陆参数，等待用户回填短信验证码
-		keepLoginParam = err != nil && y.loginParam != nil
-		return err
+		param.captchaPending = false
+		return y.secondDeviceAuth(loginresp.Mobile)
 	}
+	// loginSubmit can ask for a CAPTCHA even when needcaptcha did not.
+	if loginresp.ToUrl == "" && strings.TrimSpace(loginresp.Msg) == "图形验证码错误，请重新输入" {
+		return y.requestPasswordCaptcha(ctx, false)
+	}
+	param.captchaPending = false
 
 	if loginresp.ToUrl == "" {
 		return fmt.Errorf("login failed,No toUrl obtained, msg: %s", loginresp.Msg)
@@ -510,6 +523,7 @@ func (y *Cloud189PC) submitSecondDeviceAuth(smsCode string) error {
 	}
 	// 校验通过后服务端会下发DEVICEID，保存下来以后就不会再触发二次校验
 	y.saveDeviceID(res)
+	param.settings = y.passwordLoginSettings()
 
 	if authResp.Result != 0 {
 		return fmt.Errorf("second device verification failed: %s", authResp.Msg)
@@ -648,13 +662,13 @@ func (y *Cloud189PC) genQRCode(text string) error {
 	return fmt.Errorf("need verify: \n%s", qrPage)
 }
 
-func (y *Cloud189PC) initBaseParams() (*BaseLoginParam, error) {
+func (y *Cloud189PC) initBaseParams(ctx context.Context) (*BaseLoginParam, error) {
 	// 清除cookie，并带上已保存的设备标识
 	jar, _ := cookiejar.New(nil)
 	y.applyDeviceID(jar)
 	y.client.SetCookieJar(jar)
 
-	res, err := y.client.R().
+	res, err := y.client.R().SetContext(ctx).
 		SetQueryParams(map[string]string{
 			"appId":      APP_ID,
 			"clientType": CLIENT_TYPE,
@@ -675,10 +689,13 @@ func (y *Cloud189PC) initBaseParams() (*BaseLoginParam, error) {
 		}
 		return param, nil
 	}
+	if param.CaptchaToken == "" {
+		param.CaptchaToken = captchaTokenFromPage(res.String())
+	}
 
 	// 跳转地址上没有paramId，需要再问一次appConf.do
 	var appConf AppConfResp
-	_, err = y.client.R().
+	_, err = y.client.R().SetContext(ctx).
 		SetHeaders(y.loginHeaders(*param)).
 		ForceContentType("application/json;charset=UTF-8").
 		SetResult(&appConf).
@@ -708,10 +725,20 @@ func parseBaseParamFromRedirect(finalUrl *url.URL) (*BaseLoginParam, error) {
 		return nil, errors.New("no lt/reqId in the login page redirect")
 	}
 	return &BaseLoginParam{
-		Lt:      lt,
-		ReqId:   reqId,
-		Referer: finalUrl.String(),
+		Lt:           lt,
+		ReqId:        reqId,
+		Referer:      finalUrl.String(),
+		CaptchaToken: query.Get("captchaToken"),
 	}, nil
+}
+
+var captchaTokenPattern = regexp.MustCompile(`["']captchaToken["']\s+value\s*=\s*["']([^"'<>]+)["']`)
+
+func captchaTokenFromPage(body string) string {
+	if matches := captchaTokenPattern.FindStringSubmatch(body); matches != nil {
+		return html.UnescapeString(matches[1])
+	}
+	return ""
 }
 
 // parseBaseParamFromPage 兼容把参数写在页内变量里的老登陆页
@@ -728,11 +755,8 @@ func parseBaseParamFromPage(body string) (*BaseLoginParam, error) {
 	if err != nil {
 		return nil, err
 	}
-	// 老页面才有内嵌的图形验证码token
-	captchaToken, _ := matchLoginParam(body, `'captchaToken' value='(.+?)'`, "captchaToken")
-
 	param := &BaseLoginParam{
-		CaptchaToken: captchaToken,
+		CaptchaToken: captchaTokenFromPage(body),
 		Lt:           lt,
 		ParamId:      paramId,
 		ReqId:        reqId,
@@ -761,19 +785,17 @@ func matchLoginParam(body, pattern, name string) (string, error) {
 /* 初始化登陆需要的参数
  *  如果遇到验证码返回错误
  */
-func (y *Cloud189PC) initLoginParam() error {
-	y.loginParam = nil
-
-	baseParam, err := y.initBaseParams()
+func (y *Cloud189PC) initLoginParam(ctx context.Context) error {
+	baseParam, err := y.initBaseParams(ctx)
 	if err != nil {
 		return err
 	}
 
-	y.loginParam = &LoginParam{BaseLoginParam: *baseParam}
+	param := &LoginParam{BaseLoginParam: *baseParam}
 
 	// 获取rsa公钥
 	var encryptConf EncryptConfResp
-	_, err = y.client.R().
+	_, err = y.client.R().SetContext(ctx).
 		ForceContentType("application/json;charset=UTF-8").SetResult(&encryptConf).
 		SetFormData(map[string]string{"appId": APP_ID}).
 		Post(AUTH_URL + "/api/logbox/config/encryptConf.do")
@@ -781,62 +803,43 @@ func (y *Cloud189PC) initLoginParam() error {
 		return err
 	}
 
-	y.loginParam.jRsaKey = fmt.Sprintf("-----BEGIN PUBLIC KEY-----\n%s\n-----END PUBLIC KEY-----", encryptConf.Data.PubKey)
-	y.loginParam.rsaPrefix = encryptConf.Data.Pre
-	y.loginParam.RsaUsername = y.loginParam.encryptSecret(y.Username)
-	y.loginParam.RsaPassword = y.loginParam.encryptSecret(y.Password)
+	param.jRsaKey = fmt.Sprintf("-----BEGIN PUBLIC KEY-----\n%s\n-----END PUBLIC KEY-----", encryptConf.Data.PubKey)
+	param.rsaPrefix = encryptConf.Data.Pre
+	param.RsaUsername = param.encryptSecret(y.Username)
+	param.RsaPassword = param.encryptSecret(y.Password)
 
 	// 判断是否需要验证码
-	resp, err := y.client.R().
-		SetHeaders(y.loginHeaders(y.loginParam.BaseLoginParam)).
+	resp, err := y.client.R().SetContext(ctx).
+		SetHeaders(y.loginHeaders(param.BaseLoginParam)).
 		SetFormData(map[string]string{
 			"appKey":      APP_ID,
 			"accountType": ACCOUNT_TYPE,
-			"userName":    y.loginParam.RsaUsername,
+			"userName":    param.RsaUsername,
 		}).Post(AUTH_URL + "/api/logbox/oauth2/needcaptcha.do")
 	if err != nil {
 		return err
 	}
-	if resp.String() == "0" {
+	if !resp.IsSuccess() {
+		return fmt.Errorf("failed to check whether image verification is required (HTTP %d)", resp.StatusCode())
+	}
+	param.settings = y.passwordLoginSettings()
+	switch strings.TrimSpace(resp.String()) {
+	case "0":
+		y.loginParam = param
 		return nil
+	case "1":
+		y.loginParam = param
+		return y.requestPasswordCaptcha(ctx, true)
+	default:
+		return errors.New("unexpected image verification response from 189 Cloud")
 	}
-
-	// 拉取验证码
-	imgRes, err := y.client.R().
-		SetQueryParams(map[string]string{
-			"token": y.loginParam.CaptchaToken,
-			"REQID": y.loginParam.ReqId,
-			"rnd":   fmt.Sprint(timestamp()),
-		}).
-		Get(AUTH_URL + "/api/logbox/oauth2/picCaptcha.do")
-	if err != nil {
-		return fmt.Errorf("failed to obtain verification code")
-	}
-	if imgRes.Size() > 20 {
-		if setting.GetStr(conf.OcrApi) != "" && !y.NoUseOcr {
-			vRes, err := base.RestyClient.R().
-				SetMultipartField("image", "validateCode.png", "image/png", bytes.NewReader(imgRes.Body())).
-				Post(setting.GetStr(conf.OcrApi))
-			if err != nil {
-				return err
-			}
-			if jsoniter.Get(vRes.Body(), "status").ToInt() == 200 {
-				y.VCode = jsoniter.Get(vRes.Body(), "result").ToString()
-				return nil
-			}
-		}
-
-		// 返回验证码图片给前端
-		return fmt.Errorf(`need img validate code: <img src="data:image/png;base64,%s"/>`, base64.StdEncoding.EncodeToString(imgRes.Body()))
-	}
-	return nil
 }
 
 // getQRCode 获取并返回二维码
 func (y *Cloud189PC) initQRCodeParam() (err error) {
 	y.qrcodeParam = nil
 
-	baseParam, err := y.initBaseParams()
+	baseParam, err := y.initBaseParams(context.Background())
 	if err != nil {
 		return err
 	}
@@ -948,7 +951,7 @@ func (y *Cloud189PC) refreshTokenWithRetry(retryCount int) (err error) {
 			return errors.New(refreshErr)
 		}
 		// 密码登录模式下，尝试回退到完整登录
-		return y.login()
+		return y.login(context.Background())
 	}
 
 	y.Addition.AccessToken = tokenInfo.AccessToken

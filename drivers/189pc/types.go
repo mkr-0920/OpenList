@@ -105,6 +105,10 @@ type LoginParam struct {
 	// 设备二次校验时服务端返回的加密手机号
 	SecondAuthMobile string
 
+	settings       passwordLoginSettings
+	captchaPending bool
+	captchaPrompt  string
+
 	BaseLoginParam
 }
 
