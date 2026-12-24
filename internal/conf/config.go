@@ -2,6 +2,7 @@ package conf
 
 import (
 	"path/filepath"
+	"runtime"
 
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils/random"
 )
@@ -107,32 +108,34 @@ type SFTP struct {
 }
 
 type Config struct {
-	Force                 bool        `json:"force" env:"FORCE"`
-	SiteURL               string      `json:"site_url" env:"SITE_URL"`
-	Cdn                   string      `json:"cdn" env:"CDN"`
-	JwtSecret             string      `json:"jwt_secret" env:"JWT_SECRET"`
-	TokenExpiresIn        int         `json:"token_expires_in" env:"TOKEN_EXPIRES_IN"`
-	Database              Database    `json:"database" envPrefix:"DB_"`
-	Meilisearch           Meilisearch `json:"meilisearch" envPrefix:"MEILISEARCH_"`
-	Scheme                Scheme      `json:"scheme"`
-	TempDir               string      `json:"temp_dir" env:"TEMP_DIR"`
-	BleveDir              string      `json:"bleve_dir" env:"BLEVE_DIR"`
-	DistDir               string      `json:"dist_dir"`
-	Log                   LogConfig   `json:"log" envPrefix:"LOG_"`
-	DelayedStart          int         `json:"delayed_start" env:"DELAYED_START"`
-	AutoMemoryLimit       int         `json:"auto_memory_limit" env:"AUTO_MEMORY_LIMIT"`
-	MinFreeMemory         int         `json:"min_free_memory" env:"MIN_FREE_MEMORY"`
-	MaxBlockLimit         int         `json:"max_block_limit" env:"MAX_BLOCK_LIMIT"`
-	MaxConnections        int         `json:"max_connections" env:"MAX_CONNECTIONS"`
-	MaxConcurrency        int         `json:"max_concurrency" env:"MAX_CONCURRENCY"`
-	TlsInsecureSkipVerify bool        `json:"tls_insecure_skip_verify" env:"TLS_INSECURE_SKIP_VERIFY"`
-	Tasks                 TasksConfig `json:"tasks" envPrefix:"TASKS_"`
-	Cors                  Cors        `json:"cors" envPrefix:"CORS_"`
-	S3                    S3          `json:"s3" envPrefix:"S3_"`
-	FTP                   FTP         `json:"ftp" envPrefix:"FTP_"`
-	SFTP                  SFTP        `json:"sftp" envPrefix:"SFTP_"`
-	LastLaunchedVersion   string      `json:"last_launched_version"`
-	ProxyAddress          string      `json:"proxy_address" env:"PROXY_ADDRESS"`
+	Force                    bool        `json:"force" env:"FORCE"`
+	SiteURL                  string      `json:"site_url" env:"SITE_URL"`
+	Cdn                      string      `json:"cdn" env:"CDN"`
+	JwtSecret                string      `json:"jwt_secret" env:"JWT_SECRET"`
+	TokenExpiresIn           int         `json:"token_expires_in" env:"TOKEN_EXPIRES_IN"`
+	Database                 Database    `json:"database" envPrefix:"DB_"`
+	Meilisearch              Meilisearch `json:"meilisearch" envPrefix:"MEILISEARCH_"`
+	Scheme                   Scheme      `json:"scheme"`
+	TempDir                  string      `json:"temp_dir" env:"TEMP_DIR"`
+	BleveDir                 string      `json:"bleve_dir" env:"BLEVE_DIR"`
+	DistDir                  string      `json:"dist_dir"`
+	Log                      LogConfig   `json:"log" envPrefix:"LOG_"`
+	DelayedStart             int         `json:"delayed_start" env:"DELAYED_START"`
+	AutoMemoryLimit          int         `json:"auto_memory_limit" env:"AUTO_MEMORY_LIMIT"`
+	MinFreeMemory            int         `json:"min_free_memory" env:"MIN_FREE_MEMORY"`
+	MaxBlockLimit            int         `json:"max_block_limit" env:"MAX_BLOCK_LIMIT"`
+	MaxConnections           int         `json:"max_connections" env:"MAX_CONNECTIONS"`
+	DownloadCacheCapacityMiB int         `json:"download_cache_capacity_mib" env:"DOWNLOAD_CACHE_CAPACITY_MIB"`
+	DownloadCacheTTLSeconds  int         `json:"download_cache_ttl_seconds" env:"DOWNLOAD_CACHE_TTL_SECONDS"`
+	MaxConcurrency           int         `json:"max_concurrency" env:"MAX_CONCURRENCY"`
+	TlsInsecureSkipVerify    bool        `json:"tls_insecure_skip_verify" env:"TLS_INSECURE_SKIP_VERIFY"`
+	Tasks                    TasksConfig `json:"tasks" envPrefix:"TASKS_"`
+	Cors                     Cors        `json:"cors" envPrefix:"CORS_"`
+	S3                       S3          `json:"s3" envPrefix:"S3_"`
+	FTP                      FTP         `json:"ftp" envPrefix:"FTP_"`
+	SFTP                     SFTP        `json:"sftp" envPrefix:"SFTP_"`
+	LastLaunchedVersion      string      `json:"last_launched_version"`
+	ProxyAddress             string      `json:"proxy_address" env:"PROXY_ADDRESS"`
 }
 
 func DefaultConfig(dataDir string) *Config {
@@ -140,6 +143,10 @@ func DefaultConfig(dataDir string) *Config {
 	indexDir := filepath.Join(dataDir, "bleve")
 	logPath := filepath.Join(dataDir, "log/log.log")
 	dbPath := filepath.Join(dataDir, "data.db")
+	capacity, ttl := 512, 300
+	if runtime.GOOS == "android" {
+		capacity, ttl = 128, 180
+	}
 	return &Config{
 		Scheme: Scheme{
 			Address:    "0.0.0.0",
@@ -179,10 +186,12 @@ func DefaultConfig(dataDir string) *Config {
 				},
 			},
 		},
-		AutoMemoryLimit:       4,
-		MaxConnections:        0,
-		MaxConcurrency:        64,
-		TlsInsecureSkipVerify: false,
+		AutoMemoryLimit:          4,
+		MaxConnections:           0,
+		MaxConcurrency:           64,
+		DownloadCacheCapacityMiB: capacity,
+		DownloadCacheTTLSeconds:  ttl,
+		TlsInsecureSkipVerify:    false,
 		Tasks: TasksConfig{
 			Download: TaskConfig{
 				Workers:  5,

@@ -5,60 +5,59 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/rand/v2"
 	"net/http"
-	stdpath "path"
+	"net/url"
 	"strconv"
+	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
-	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	hcache "github.com/OpenListTeam/OpenList/v4/internal/hybrid_cache"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
 	"github.com/OpenListTeam/OpenList/v4/pkg/buffer"
-	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
-
 	"github.com/OpenListTeam/OpenList/v4/pkg/http_range"
-	"github.com/aws/aws-sdk-go/aws/awsutil"
-	log "github.com/sirupsen/logrus"
+	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 )
 
-// DefaultDownloadPartSize is the default range of bytes to get at a time when
-// using Download().
-const DefaultDownloadPartSize = utils.MB * 8
-
-// DefaultDownloadConcurrency is the default number of goroutines to spin up
-// when using Download().
-const DefaultDownloadConcurrency = 2
-
-// DefaultPartBodyMaxRetries is the default number of retries to make when a part fails to download.
-const DefaultPartBodyMaxRetries = 3
+const (
+	DefaultDownloadPartSize    = utils.MB * 8
+	DefaultDownloadConcurrency = 2
+	DefaultPartBodyMaxRetries  = 3
+)
 
 var DefaultConcurrencyLimit *ConcurrencyLimit
 
 type Downloader struct {
-	PartSize int
-
-	// PartBodyMaxRetries is the number of retry attempts to make for failed part downloads.
+	PartSize           int
 	PartBodyMaxRetries int
+	Concurrency        int
+	Adaptive           bool
+	MinConcurrency     int
+	MaxConcurrency     int
+	Driver             string
+	HttpClient         HttpRequestFunc
+	CacheStableContent bool // Omit the transient URL from the representation key.
 
-	// The number of goroutines to spin up in parallel when sending parts.
-	// If this is set to zero, the DefaultDownloadConcurrency value will be used.
-	//
-	// Concurrency of 1 will download the parts sequentially.
-	Concurrency int
-
-	//RequestParam        HttpRequestParams
-	HttpClient HttpRequestFunc
+	// Refresh replaces an expired link's URL and headers. At most one call is
+	// made per download, even when multiple chunks see the stale link.
+	Refresh func(context.Context, string, int) (string, http.Header, error)
 
 	*ConcurrencyLimit
 }
+
 type HttpRequestFunc func(ctx context.Context, params *HttpRequestParams) (*http.Response, error)
 
+type HttpRequestParams struct {
+	URL       string
+	Range     http_range.Range
+	HeaderRef http.Header
+	CacheKey  DownloadCacheKey
+	Size      int64
+}
+
 func NewDownloader(options ...func(*Downloader)) *Downloader {
-	d := &Downloader{ //允许不设置的选项
+	d := &Downloader{
 		PartBodyMaxRetries: DefaultPartBodyMaxRetries,
 		ConcurrencyLimit:   DefaultConcurrencyLimit,
 	}
@@ -68,515 +67,612 @@ func NewDownloader(options ...func(*Downloader)) *Downloader {
 	return d
 }
 
-// Download The Downloader makes multi-thread http requests to remote URL, each chunk(except last one) has PartSize,
-// cache some data, then return Reader with assembled data
-// Supports range, do not support unknown FileSize, and will fail if FileSize is incorrect
-// memory usage is at about Concurrency*PartSize, use this wisely
-func (d Downloader) Download(ctx context.Context, p *HttpRequestParams) (readCloser io.ReadCloser, err error) {
-
-	var finalP HttpRequestParams
-	awsutil.Copy(&finalP, p)
-	if finalP.Range.Length < 0 || finalP.Range.Start+finalP.Range.Length > finalP.Size {
-		finalP.Range.Length = finalP.Size - finalP.Range.Start
-	}
-	impl := downloader{params: &finalP, cfg: d, ctx: ctx}
-
-	// Ensures we don't need nil checks later on
-	// 必需的选项
-	if impl.cfg.Concurrency == 0 {
-		impl.cfg.Concurrency = DefaultDownloadConcurrency
-	}
-	if impl.cfg.PartSize == 0 {
-		impl.cfg.PartSize = DefaultDownloadPartSize
-	}
-	if conf.MinFreeMemory > 0 && impl.cfg.PartSize > int(conf.MaxBlockLimit) {
-		impl.cfg.PartSize = int(conf.MaxBlockLimit)
-	}
-	if impl.cfg.HttpClient == nil {
-		impl.cfg.HttpClient = DefaultHttpRequestFunc
-	}
-
-	return impl.download()
-}
-
-// downloader is the implementation structure used internally by Downloader.
-type downloader struct {
-	ctx    context.Context
-	cancel context.CancelCauseFunc
-	cfg    Downloader
-
-	params  *HttpRequestParams //http request params
-	chunkCh chan chunk         //chunk chanel
-
-	//wg sync.WaitGroup
-	mu sync.Mutex
-
-	nextChunk int //next chunk id
-	bufMap    map[int]*buffer.PipeBuffer
-	written   atomic.Int64 //total bytes of file downloaded from remote
-
-	concurrency int //剩余的并发数，递减。到0时停止并发
-	pos         int64
-	maxPos      int64
-	delayMu     sync.Mutex
-	readingID   atomic.Int64 // 正在被读取的id
-
-	hc *hcache.HybridCache
-}
-
-type ConcurrencyLimit struct {
-	mu sync.Mutex
-
-	Limit uint32
-}
-
-var ErrExceedMaxConcurrency = HttpStatusCodeError(http.StatusTooManyRequests)
-
-func (l *ConcurrencyLimit) Acquire() error {
-	if l == nil {
-		return nil
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.Limit == 0 {
-		return ErrExceedMaxConcurrency
-	}
-	l.Limit--
-	return nil
-}
-func (l *ConcurrencyLimit) Release() {
-	if l == nil {
-		return
-	}
-	l.mu.Lock()
-	l.Limit++
-	l.mu.Unlock()
-}
-
-// download performs the implementation of the object download across ranged GETs.
-func (d *downloader) download() (io.ReadCloser, error) {
-	if err := d.cfg.ConcurrencyLimit.Acquire(); err != nil {
+// Download streams a known range, buffering at most one block per concurrent
+// part. Retries preserve bytes already returned to the reader.
+func (cfg Downloader) Download(ctx context.Context, p *HttpRequestParams) (io.ReadCloser, error) {
+	if err := context.Cause(ctx); err != nil {
 		return nil, err
 	}
-
-	maxPart := 1
-	if d.params.Range.Length > int64(d.cfg.PartSize) {
-		maxPart = int((d.params.Range.Length + int64(d.cfg.PartSize) - 1) / int64(d.cfg.PartSize))
+	params := *p
+	if params.Range.Start < 0 || params.Range.Start > params.Size {
+		return nil, HttpStatusCodeError(http.StatusRequestedRangeNotSatisfiable)
 	}
-	if maxPart < d.cfg.Concurrency {
-		d.cfg.Concurrency = maxPart
+	if remaining := params.Size - params.Range.Start; params.Range.Length < 0 || params.Range.Length > remaining {
+		params.Range.Length = remaining
 	}
-	log.Debugf("cfgConcurrency:%d", d.cfg.Concurrency)
+	if params.Range.Length == 0 {
+		return io.NopCloser(strings.NewReader("")), nil
+	}
+	params.HeaderRef = params.HeaderRef.Clone()
 
-	if maxPart == 1 {
-		resp, err := d.cfg.HttpClient(d.ctx, d.params)
+	if cfg.Concurrency <= 0 {
+		cfg.Concurrency = DefaultDownloadConcurrency
+	}
+	if cfg.PartSize <= 0 {
+		cfg.PartSize = DefaultDownloadPartSize
+	}
+	if conf.MinFreeMemory > 0 && conf.MaxBlockLimit > 0 && uint64(cfg.PartSize) > conf.MaxBlockLimit {
+		cfg.PartSize = int(conf.MaxBlockLimit)
+	}
+	if cfg.HttpClient == nil {
+		cfg.HttpClient = DefaultHttpRequestFunc
+	}
+
+	priority := getDownloadPriority(ctx)
+	started := time.Now()
+	partSize := int64(cfg.PartSize)
+	firstPartSize := min(partSize, params.Range.Length)
+	if cfg.Adaptive {
+		firstPartSize = min(firstPartSize, utils.MB)
+	}
+	partCount := int64(1)
+	if remaining := params.Range.Length - firstPartSize; remaining > 0 {
+		partCount = 2 + (remaining-1)/partSize
+	}
+	var playback playbackSizing
+	if cfg.Adaptive && priority == priorityPlayback {
+		// The count is an upper bound for concurrency during startup. The
+		// range end, rather than a precomputed part count, ends the download.
+		partCount = 1 + (params.Range.Length-1)/firstPartSize
+		playback = newPlaybackSizing(ctx, started, params.Range, firstPartSize)
+	}
+	maximum := cfg.Concurrency
+	if cfg.Adaptive && cfg.MaxConcurrency > 0 {
+		maximum = cfg.MaxConcurrency
+	}
+	maximum = int(min(int64(maximum), partCount))
+	minimum := min(max(1, cfg.MinConcurrency), maximum)
+	target := max(minimum, min(cfg.Concurrency, maximum))
+
+	d := &downloader{
+		cfg:           cfg,
+		params:        params,
+		started:       started,
+		priority:      priority,
+		promoted:      promotionSignal(ctx),
+		parts:         make(map[int]*downloadPart),
+		bodies:        make(map[*downloadBody]struct{}),
+		waiting:       make(map[int]struct{}),
+		changed:       make(chan struct{}),
+		nextStart:     params.Range.Start,
+		end:           params.Range.Start + params.Range.Length,
+		buffered:      partCount > 1,
+		firstPartSize: firstPartSize,
+		playback:      playback,
+		control:       concurrencyControl{min: minimum, max: maximum, target: target},
+	}
+	d.ctx, d.cancel = context.WithCancelCause(ctx)
+	// A playback reader must never depend on a background fill that the
+	// playback scheduler can pause.
+	if c := downloadCache.Load(); c != nil && c.stats.Enabled && params.CacheKey.Valid() &&
+		params.CacheKey.size == params.Size && d.priority != priorityPreload {
+		d.rangeCache = c
+		url := ""
+		if !cfg.CacheStableContent {
+			url = params.URL
+		}
+		d.representation = cacheRepresentation(params.CacheKey, params.HeaderRef, url)
+	}
+
+	if d.buffered {
+		var err error
+		d.cache, err = hcache.NewHybridCache(uint64(cfg.PartSize), uint64(params.Range.Length))
 		if err != nil {
-			d.cfg.ConcurrencyLimit.Release()
+			d.cancel(err)
 			return nil, err
 		}
-		closeFunc := resp.Body.Close
-		resp.Body = utils.NewReadCloser(resp.Body, func() error {
-			d.mu.Lock()
-			defer d.mu.Unlock()
-			var err error
-			if closeFunc != nil {
-				d.cfg.ConcurrencyLimit.Release()
-				err = closeFunc()
-				closeFunc = nil
-			}
-			return err
-		})
-		return resp.Body, nil
 	}
-	d.ctx, d.cancel = context.WithCancelCause(d.ctx)
-
-	// workers
-	d.chunkCh = make(chan chunk, d.cfg.Concurrency)
-
-	d.pos = d.params.Range.Start
-	d.maxPos = d.params.Range.Start + d.params.Range.Length
-	d.concurrency = d.cfg.Concurrency
-
-	var err error
-	d.hc, err = hcache.NewHybridCache(uint64(d.cfg.PartSize), uint64(d.params.Range.Length))
-	if err == nil {
-		d.bufMap = make(map[int]*buffer.PipeBuffer, d.cfg.Concurrency)
-		err = d.sendChunkTask(true)
+	d.provider = registerDownloadProvider(cfg.Driver, d.priority)
+	d.control.sampleAt = d.started
+	registerDownload(d)
+	if request, ok := ctx.Value(playbackSessionKey{}).(playbackRequest); ok && priority != priorityPreload {
+		d.session, d.sessionDriver = request.session, request.driver
+		d.session.attach(d)
 	}
+	context.AfterFunc(d.ctx, d.cleanup)
+
+	d.mu.Lock()
+	part, err := d.newPartLocked()
+	d.mu.Unlock()
 	if err != nil {
 		d.cancel(err)
-		d.cfg.ConcurrencyLimit.Release()
-		_ = d.interrupt()
+		d.cleanup()
 		return nil, err
 	}
 
+	// Start with the first needed range, so an upstream HTTP error is
+	// available to the caller before it commits a downstream response.
+	body, err := d.open(part)
+	if err != nil {
+		d.cancel(err)
+		d.cleanup()
+		return nil, err
+	}
+	if !d.buffered {
+		return &singleDownloadReader{d: d, part: part, body: body}, nil
+	}
+
+	go d.copyPart(part, body)
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	return &multiReadCloser{d: d, curBuf: d.popBuf(0), maxPos: maxPart}, nil
+	d.readStarted = true
+	d.fillLocked()
+	d.mu.Unlock()
+	return &multiDownloadReader{d: d, part: part}, nil
 }
 
-func (d *downloader) sendChunkTask(newConcurrency bool) (err error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.pos >= d.maxPos {
-		return nil
-	}
-	if newConcurrency {
-		if d.concurrency <= 0 {
-			return nil
-		}
-		if d.nextChunk > 0 { // 第一个不检查，因为已经检查过了
-			if err := d.cfg.ConcurrencyLimit.Acquire(); err != nil {
-				return err
-			}
-			defer func() {
-				if err != nil {
-					d.cfg.ConcurrencyLimit.Release()
-				}
-			}()
-		}
-	}
+type downloader struct {
+	cfg            Downloader
+	ctx            context.Context
+	cancel         context.CancelCauseFunc
+	params         HttpRequestParams
+	started        time.Time
+	priority       downloadPriority
+	promoted       <-chan struct{}
+	provider       *downloadProvider
+	id             uint64
+	session        *playbackSession
+	sessionDriver  string
+	rangeCache     *rangeCache
+	representation DownloadCacheRepresentation
 
-	br := d.bufMap[d.nextChunk]
-	if br == nil {
-		var b buffer.Block
-		b, err = d.hc.NextBlock()
+	mu            sync.Mutex
+	changed       chan struct{}
+	cache         *hcache.HybridCache
+	parts         map[int]*downloadPart
+	free          []*buffer.PipeBuffer
+	bodies        map[*downloadBody]struct{}
+	waiting       map[int]struct{}
+	nextID        int
+	nextStart     int64
+	end           int64
+	buffered      bool
+	readStarted   bool
+	firstPartSize int64
+	playback      playbackSizing
+	occupied      int
+	active        int
+	shared        int
+	cleaned       bool
+	cooldown      time.Time
+	control       concurrencyControl
+	guided        playbackScheduleCap
+
+	bytes     int64
+	readBytes int64
+	ttfb      time.Duration
+	retries   int
+	throttles int
+	speed     downloadRate
+
+	refreshMu   sync.Mutex
+	linkVersion int
+	refreshUsed bool
+	refreshErr  error
+	cleanOnce   sync.Once
+}
+
+type downloadPart struct {
+	id   int
+	buf  *buffer.PipeBuffer
+	done chan struct{}
+
+	left      http_range.Range // owned by the worker or the single reader
+	retry     int              // transient retry budget
+	notBefore time.Time
+
+	start    int64
+	size     int64
+	received int64        // protected by downloader.mu
+	state    string       // protected by downloader.mu
+	speed    downloadRate // protected by downloader.mu
+}
+
+func (d *downloader) newPartLocked() (*downloadPart, error) {
+	size := int64(d.cfg.PartSize)
+	r := d.params.Range
+	switch {
+	case d.playback.size > 0:
+		size = d.playback.size
+	case d.cfg.Adaptive:
+		if d.nextID == 0 {
+			size = d.firstPartSize
+		}
+	default:
+		// Keep the fixed split: put the remainder first, but borrow from
+		// part two if the first would be less than half a block.
+		if remainder := r.Length % size; d.buffered && remainder != 0 {
+			switch d.nextID {
+			case 0:
+				size = max(remainder, size/2)
+			case 1:
+				size -= max(0, size/2-remainder)
+			}
+		}
+	}
+	size = min(size, d.end-d.nextStart)
+	p := &downloadPart{
+		id:    d.nextID,
+		start: d.nextStart,
+		size:  size,
+		left:  http_range.Range{Start: d.nextStart, Length: size},
+		done:  make(chan struct{}),
+		state: "waiting",
+	}
+	if d.cache != nil {
+		if n := len(d.free); n > 0 {
+			p.buf = d.free[n-1]
+			d.free = d.free[:n-1]
+		} else {
+			block, err := d.cache.NextBlock()
+			if err != nil {
+				return nil, err
+			}
+			p.buf = buffer.NewPipeBuffer(d.ctx, block)
+		}
+		if err := p.buf.Reset(int(size)); err != nil {
+			_ = p.buf.Close()
+			return nil, err
+		}
+	}
+	d.parts[p.id] = p
+	if d.playback.size > 0 {
+		d.playback.scheduled = int(size)
+	}
+	d.nextID++
+	d.nextStart += size
+	return p, nil
+}
+
+func (d *downloader) fillLocked() {
+	for d.ctx.Err() == nil && d.nextStart < d.end && len(d.parts) < d.scheduleTargetLocked() {
+		p, err := d.newPartLocked()
 		if err != nil {
+			d.cancel(err)
+			return
+		}
+		go d.copyPart(p, nil)
+	}
+}
+
+func (d *downloader) scheduleTargetLocked() int {
+	if d.playback.seeking || d.guided.serial {
+		return 1
+	}
+	if d.guided.saving {
+		return max(d.control.min, d.control.target-1)
+	}
+	return d.control.target
+}
+
+func (d *downloader) signalLocked() {
+	close(d.changed)
+	d.changed = make(chan struct{})
+}
+
+// waitForAttempt gates all requests, including retries. When a 429 lowers
+// the target, already-open bodies can finish; only the next attempts slow down.
+func (d *downloader) waitForAttempt(ctx context.Context, p *downloadPart) error {
+	d.mu.Lock()
+	d.waiting[p.id] = struct{}{}
+	defer func() {
+		delete(d.waiting, p.id)
+		d.signalLocked()
+		d.mu.Unlock()
+	}()
+	for {
+		if err := context.Cause(ctx); err != nil {
 			return err
 		}
-		br = buffer.NewPipeBuffer(d.ctx, b)
-		d.bufMap[d.nextChunk] = br
-	}
-
-	finalSize := int64(d.cfg.PartSize)
-	switch d.nextChunk {
-	case 0:
-		// 最小分片在前面有助视频播放？
-		firstSize := d.params.Range.Length % finalSize
-		if firstSize > 0 {
-			minSize := finalSize / 2
-			// 最小分片太小就调整到一半
-			finalSize = max(firstSize, minSize)
+		isFirst := true
+		for id := range d.waiting {
+			if id < p.id {
+				isFirst = false
+				break
+			}
 		}
-	case 1:
-		firstSize := d.params.Range.Length % finalSize
-		minSize := finalSize / 2
-		if firstSize > 0 && firstSize < minSize {
-			finalSize += firstSize - minSize
+		delay := time.Until(maxTime(d.cooldown, p.notBefore))
+		if delay <= 0 && isFirst && d.occupied < d.scheduleTargetLocked() {
+			d.occupied++
+			p.state = "waiting"
+			return nil
 		}
-	}
-	err = br.Reset(int(finalSize))
-	if err != nil {
-		return err // 分片算法错误或者下载中断
-	}
-	ch := chunk{
-		start: d.pos,
-		size:  finalSize,
-		id:    d.nextChunk,
-		buf:   br,
-
-		newConcurrency: newConcurrency,
-	}
-	d.pos += finalSize
-	d.nextChunk++
-	select {
-	case <-d.ctx.Done():
-		return context.Cause(d.ctx)
-	case d.chunkCh <- ch:
-		if newConcurrency {
-			// The worker owns the acquired slot only after its chunk is queued.
-			go d.downloadPart()
-			d.concurrency--
-		}
-		return nil
+		changed := d.changed
+		d.mu.Unlock()
+		waitDownload(ctx, changed, delay)
+		d.mu.Lock()
 	}
 }
 
-// when the final reader Close, we interrupt
-func (d *downloader) interrupt() error {
-	err := context.Cause(d.ctx)
-	if err == nil {
-		if d.written.Load() != d.params.Range.Length {
-			err = fmt.Errorf("interrupted")
+func (d *downloader) copyPart(p *downloadPart, body *downloadBody) {
+	defer close(p.done)
+	for {
+		var err error
+		if body == nil {
+			body, err = d.open(p)
+			if err != nil {
+				d.cancel(err)
+				return
+			}
 		}
-	} else if errors.Is(err, context.Canceled) {
-		err = nil
+		n, writeErr := utils.CopyWithBufferN(p.buf, body, body.length)
+		p.left.Start += n
+		p.left.Length -= n
+		readErr := body.readErr
+		spanComplete := body.length == 0
+		body.close(spanComplete)
+		body = nil
+
+		if p.left.Length == 0 {
+			d.mu.Lock()
+			p.state = "ready"
+			d.mu.Unlock()
+			return
+		}
+		if spanComplete {
+			continue
+		}
+		if readErr == nil {
+			d.cancel(writeErr)
+			return
+		}
+		if err = d.retryPart(p, readErr, retryBackoff(p.retry)); err != nil {
+			d.cancel(err)
+			return
+		}
 	}
-	d.cancel(err)
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.bufMap != nil {
-		for _, buf := range d.bufMap {
+}
+
+func (d *downloader) consume(n int) {
+	if n > 0 {
+		d.mu.Lock()
+		d.readBytes += int64(n)
+		d.mu.Unlock()
+	}
+}
+
+func (d *downloader) cleanup() {
+	d.cleanOnce.Do(func() {
+		d.mu.Lock()
+		if errors.Is(context.Cause(d.ctx), context.Canceled) {
+			d.playback.abandon(time.Now(), d.started, d.params.Range, d.readBytes)
+		}
+		bodies := make([]*downloadBody, 0, len(d.bodies))
+		for body := range d.bodies {
+			bodies = append(bodies, body)
+		}
+		bufs := d.free
+		for _, p := range d.parts {
+			if p.buf != nil {
+				bufs = append(bufs, p.buf)
+			}
+		}
+		cache := d.cache
+		d.cache = nil
+		d.mu.Unlock()
+
+		for _, body := range bodies {
+			body.close(false)
+		}
+		for _, buf := range bufs {
 			_ = buf.Close()
 		}
-		d.bufMap = nil
-	}
-	if d.hc != nil {
-		_ = d.hc.Close()
-		d.hc = nil
-	}
-	if d.maxPos != 0 {
-		d.maxPos = 0
-		close(d.chunkCh)
-		if d.concurrency > 0 {
-			d.concurrency = -d.concurrency
+		if cache != nil {
+			_ = cache.Close()
 		}
-		log.Debugf("maxConcurrency:%d", d.cfg.Concurrency+d.concurrency)
-	}
-	return err
-}
-func (d *downloader) popBuf(id int) *buffer.PipeBuffer {
-	br := d.bufMap[id]
-	if br != nil {
-		delete(d.bufMap, id)
-		d.bufMap[-1] = br // -1 保存最后一次取出的buf用来关闭
-	}
-	return br
+		d.mu.Lock()
+		d.cleaned = true
+		idle := d.shared == 0
+		d.mu.Unlock()
+		if idle {
+			d.unregister()
+		}
+	})
 }
 
-func (d *downloader) finishBuf(nextId int, prev *buffer.PipeBuffer) (next *buffer.PipeBuffer) {
-	d.readingID.Store(int64(nextId))
-
-	d.mu.Lock()
-	shouldSendTask := d.bufMap[d.nextChunk] == nil
-	if shouldSendTask {
-		d.bufMap[d.nextChunk] = prev
-	}
-	d.mu.Unlock()
-
-	if shouldSendTask {
-		_ = d.sendChunkTask(false)
-	} else {
-		_ = prev.Close()
-	}
-
+// A cache fill can keep serving other readers after the download that
+// started it closes. Keep its upstream counters registered until it stops.
+func (d *downloader) retainShared() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.popBuf(nextId)
+	if err := context.Cause(d.ctx); err != nil {
+		return err
+	}
+	d.shared++
+	return nil
 }
 
-// downloadPart is an individual goroutine worker reading from the ch channel
-// and performing Http request on the data with a given byte range.
-func (d *downloader) downloadPart() {
-	defer d.cfg.ConcurrencyLimit.Release()
-	for {
+func (d *downloader) releaseShared() {
+	d.mu.Lock()
+	d.shared--
+	idle := d.cleaned && d.shared == 0
+	d.mu.Unlock()
+	if idle {
+		d.unregister()
+	}
+}
+
+func (d *downloader) unregister() {
+	unregisterDownloadProvider(d.cfg.Driver, d.priority, d.provider)
+	unregisterDownload(d.id)
+	if d.session != nil {
+		d.session.detach(d)
+	}
+}
+
+func (d *downloader) close() error {
+	cause := context.Cause(d.ctx)
+	d.mu.Lock()
+	incomplete := d.readBytes != d.params.Range.Length
+	d.mu.Unlock()
+	d.cancel(context.Canceled)
+	d.cleanup()
+	if cause == nil && d.buffered && incomplete {
+		return errors.New("interrupted")
+	}
+	if errors.Is(cause, context.Canceled) {
+		return nil
+	}
+	return cause
+}
+
+type multiDownloadReader struct {
+	d    *downloader
+	part *downloadPart
+}
+
+func (r *multiDownloadReader) Read(dst []byte) (int, error) {
+	for r.part != nil {
+		endWait := r.d.beginPlaybackWait(r.part)
+		n, err := r.part.buf.Read(dst)
+		if endWait != nil {
+			endWait()
+		}
+		r.d.consume(n)
+		if err != io.EOF {
+			if cause := context.Cause(r.d.ctx); err != nil && cause != nil {
+				err = cause
+			}
+			return n, err
+		}
+		part := r.part
 		select {
-		case <-d.ctx.Done():
-			return
-		case c, ok := <-d.chunkCh:
-			if !ok {
-				return
-			}
-			if !d.downloadChunk(&c) {
-				return
+		case <-part.done:
+		case <-r.d.ctx.Done():
+			return n, context.Cause(r.d.ctx)
+		}
+		r.d.mu.Lock()
+		finished := part.start+part.size == r.d.end
+		if r.d.ctx.Err() == nil {
+			delete(r.d.parts, part.id)
+			r.d.free = append(r.d.free, part.buf)
+			if !finished {
+				r.d.updatePlaybackSizingLocked(time.Now())
+				r.d.fillLocked()
 			}
 		}
+		r.part = r.d.parts[part.id+1]
+		r.d.mu.Unlock()
+		if finished {
+			r.d.cancel(nil)
+			return n, io.EOF
+		}
+		if cause := context.Cause(r.d.ctx); cause != nil {
+			return n, cause
+		}
+		if n != 0 {
+			return n, nil
+		}
 	}
+	if cause := context.Cause(r.d.ctx); cause != nil && !errors.Is(cause, context.Canceled) {
+		return 0, cause
+	}
+	return 0, io.EOF
 }
 
-// downloadChunk downloads the chunk
-func (d *downloader) downloadChunk(ch *chunk) bool {
-	log.Debugf("start chunk_%d, %+v", ch.id, ch)
-	params := d.getParamsFromChunk(ch)
-	var err error
-	for retry := 0; retry <= d.cfg.PartBodyMaxRetries; retry++ {
-		var n int64
-		n, err = d.tryDownloadChunk(params, ch)
-		if err == nil {
-			d.incrWritten(n)
-			log.Debugf("chunk_%d downloaded", ch.id)
-			return true
-		}
-		if d.ctx.Err() != nil {
-			return false
-		}
-		// Check if the returned error is an errNeedRetry.
-		// If this occurs we unwrap the err to set the underlying error
-		// and attempt any remaining retries.
-		if e, ok := err.(*errNeedRetry); ok {
-			err = e.Unwrap()
-			if n > 0 {
-				// 测试：下载时 断开openlist向云盘发起的下载连接
-				// 校验：下载完后校验文件哈希值 一致
-				d.incrWritten(n)
-				ch.start += n
-				ch.size -= n
-				params.Range.Start = ch.start
-				params.Range.Length = ch.size
-			}
-			log.Warnf("err chunk_%d, object part download error %s, retrying attempt %d. %v",
-				ch.id, params.URL, retry, err)
-		} else if err == errInfiniteRetry {
-			retry--
-		} else if err == errCancelConcurrency {
-			return false // 取消一个的并发
-		} else {
-			break
-		}
-	}
-	if err != nil {
-		d.cancel(err) // 取消所有的并发
-	}
-	return false
+func (r *multiDownloadReader) Close() error { return r.d.close() }
+
+type singleDownloadReader struct {
+	d    *downloader
+	part *downloadPart
+	body *downloadBody
 }
 
-func (d *downloader) delay(ti time.Duration) bool {
-	t := time.NewTimer(ti)
-	select {
-	case <-d.ctx.Done():
-		t.Stop()
-		return false
-	case <-t.C:
-		return true
+func (r *singleDownloadReader) Read(dst []byte) (int, error) {
+	p := r.part
+	if p.left.Length == 0 {
+		return 0, io.EOF
 	}
-}
-
-var errCancelConcurrency = errors.New("")
-var errInfiniteRetry = errors.New("")
-
-func (d *downloader) tryDownloadChunk(params *HttpRequestParams, ch *chunk) (int64, error) {
-	resp, err := d.cfg.HttpClient(d.ctx, params)
-	if err != nil {
-		statusCode, ok := errs.UnwrapOrSelf(err).(HttpStatusCodeError)
-		if !ok {
-			return 0, err
+	if len(dst) == 0 {
+		return 0, nil
+	}
+	for {
+		if cause := context.Cause(r.d.ctx); cause != nil {
+			return 0, cause
 		}
-		if statusCode == http.StatusRequestedRangeNotSatisfiable {
-			return 0, err
-		}
-		if ch.id == 0 { //第1个任务 有限的重试，超过重试就会结束请求
-			switch statusCode {
-			default:
+		if r.body == nil {
+			b, err := r.d.open(p)
+			if err != nil {
+				r.d.cancel(err)
 				return 0, err
-			case http.StatusTooManyRequests:
-			case http.StatusBadGateway:
-			case http.StatusServiceUnavailable:
-			case http.StatusGatewayTimeout:
 			}
-			if !d.delay(time.Millisecond * time.Duration(rand.Uint32N(300)+200)) {
-				return 0, errCancelConcurrency
-			}
-			return 0, &errNeedRetry{err}
+			r.body = b
 		}
-
-		// 来到这 说明第1个分片下载 连接成功了
-		// 后续分片下载出错都当超载处理
-		log.Debugf("err chunk_%d, try downloading:%v", ch.id, err)
-
-		d.mu.Lock()
-		isCancelConcurrency := ch.newConcurrency
-		if d.concurrency > 0 { // 取消剩余的并发任务
-			// 用于计算实际的并发数
-			d.concurrency = -d.concurrency
-			isCancelConcurrency = true
+		endWait := r.d.beginPlaybackWait(p)
+		n, err := r.body.Read(dst[:min(int64(len(dst)), r.body.length)])
+		if endWait != nil {
+			endWait()
 		}
-		if isCancelConcurrency {
-			d.concurrency--
-			d.mu.Unlock()
-			select {
-			case <-d.ctx.Done():
-				return 0, errCancelConcurrency
-			case d.chunkCh <- *ch:
-				return 0, errCancelConcurrency
-			}
+		p.left.Start += int64(n)
+		p.left.Length -= int64(n)
+		r.d.consume(n)
+		if p.left.Length == 0 {
+			r.body.close(true)
+			r.d.cancel(nil)
+			return n, io.EOF
 		}
-		d.mu.Unlock()
-		if int64(ch.id) != d.readingID.Load() { //正在被读取的优先重试
-			d.delayMu.Lock()
-			defer d.delayMu.Unlock()
-			if !d.delay(time.Millisecond * time.Duration(rand.Uint32N(300)+200)) {
-				return 0, errCancelConcurrency
-			}
+		if r.body.length == 0 {
+			r.body.close(true)
+			r.body = nil
+			err = nil
 		}
-		return 0, errInfiniteRetry
-	}
-
-	defer resp.Body.Close()
-	//only check file size on the first task
-	if ch.id == 0 {
-		err = d.checkTotalBytes(resp)
 		if err != nil {
-			return 0, err
-		}
-	}
-	_ = d.sendChunkTask(true)
-	n, err := utils.CopyWithBuffer(ch.buf, resp.Body)
-
-	if err != nil {
-		return n, &errNeedRetry{err}
-	}
-	if n != ch.size {
-		err = fmt.Errorf("chunk download size incorrect, expected=%d, got=%d", ch.size, n)
-		return n, &errNeedRetry{err}
-	}
-
-	return n, nil
-}
-func (d *downloader) getParamsFromChunk(ch *chunk) *HttpRequestParams {
-	var params HttpRequestParams
-	awsutil.Copy(&params, d.params)
-
-	// Get the getBuf byte range of data
-	params.Range = http_range.Range{Start: ch.start, Length: ch.size}
-	return &params
-}
-
-func (d *downloader) checkTotalBytes(resp *http.Response) error {
-	var err error
-	totalBytes := int64(-1)
-	contentRange := resp.Header.Get("Content-Range")
-	if len(contentRange) == 0 {
-		// ContentRange is nil when the full file contents is provided, and
-		// is not chunked. Use ContentLength instead.
-		if resp.ContentLength > 0 {
-			totalBytes = resp.ContentLength
-		}
-	} else {
-
-		// Checking for whether a numbered total exists
-		// If one does not exist, we will assume the total to be -1, undefined,
-		// and sequentially download each chunk until hitting a 416 error
-
-		totalStr := stdpath.Base(contentRange)
-		if totalStr != "*" {
-			var total int64
-			if total, err = strconv.ParseInt(totalStr, 10, 64); err != nil {
-				err = fmt.Errorf("failed extracting file size: %s", totalStr)
-			} else {
-				totalBytes = total
+			r.body.close(false)
+			r.body = nil
+			err = r.d.retryPart(p, err, retryBackoff(p.retry))
+			if err != nil {
+				r.d.cancel(err)
+				return n, err
 			}
-		} else {
-			err = fmt.Errorf("file size unknown: %s", contentRange)
 		}
-
+		if n > 0 || r.body != nil {
+			return n, nil
+		}
 	}
-	if totalBytes != d.params.Size && err == nil {
-		err = fmt.Errorf("expect file size=%d unmatch remote report size=%d, need refresh cache", d.params.Size, totalBytes)
-	}
-	return err
-
 }
 
-func (d *downloader) incrWritten(n int64) {
-	d.written.Add(n)
-}
+func (r *singleDownloadReader) Close() error { return r.d.close() }
 
-// Chunk represents a single chunk of data to write by the worker routine.
-// This structure also implements an io.SectionReader style interface for
-// io.WriterAt, effectively making it an io.SectionWriter (which does not
-// exist).
-type chunk struct {
-	start int64
-	size  int64
-	buf   *buffer.PipeBuffer
-	id    int
+func validateDownloadRange(resp *http.Response, want http_range.Range, total int64) error {
+	contentRange := resp.Header.Get("Content-Range")
+	if contentRange == "" {
+		if resp.StatusCode == http.StatusOK && want.Start == 0 && want.Length == total &&
+			(resp.ContentLength < 0 || resp.ContentLength == total) {
+			return nil
+		}
+		return errors.New("upstream did not return the requested range")
+	}
 
-	newConcurrency bool
+	if resp.StatusCode != http.StatusPartialContent || (resp.ContentLength >= 0 && resp.ContentLength != want.Length) {
+		return errors.New("inconsistent upstream partial response")
+	}
+	_, totalStr, haveTotal := strings.Cut(contentRange, "/")
+	if !haveTotal {
+		return errors.New("invalid upstream content range")
+	}
+	start, end, err := http_range.ParseContentRange(contentRange)
+	if err != nil || start != want.Start || end != want.Start+want.Length-1 {
+		return errors.New("upstream returned a different range")
+	}
+	reported, err := strconv.ParseInt(totalStr, 10, 64)
+	if err != nil || reported != total {
+		return fmt.Errorf("upstream range size differs from expected file size %d", total)
+	}
+	return nil
 }
 
 func DefaultHttpRequestFunc(ctx context.Context, params *HttpRequestParams) (*http.Response, error) {
-	header := http_range.ApplyRangeToHttpHeader(params.Range, params.HeaderRef)
-	return RequestHttp(ctx, "GET", header, params.URL)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, params.URL, nil)
+	if err != nil {
+		return nil, errors.New("invalid download request")
+	}
+	req.Header = http_range.ApplyRangeToHttpHeader(params.Range, params.HeaderRef.Clone())
+	resp, err := HttpClient().Do(req)
+	var transportErr *url.Error
+	if errors.As(err, &transportErr) {
+		// Do not propagate signed URLs into proxy error responses or logs.
+		err = transportErr.Err
+	}
+	return resp, err
 }
 
 func GetRangeReaderHttpRequestFunc(rangeReader model.RangeReaderIF) HttpRequestFunc {
@@ -585,7 +681,6 @@ func GetRangeReaderHttpRequestFunc(rangeReader model.RangeReaderIF) HttpRequestF
 		if err != nil {
 			return nil, err
 		}
-
 		return &http.Response{
 			StatusCode: http.StatusPartialContent,
 			Status:     http.StatusText(http.StatusPartialContent),
@@ -596,50 +691,4 @@ func GetRangeReaderHttpRequestFunc(rangeReader model.RangeReaderIF) HttpRequestF
 			ContentLength: params.Range.Length,
 		}, nil
 	}
-}
-
-type HttpRequestParams struct {
-	URL string
-	//only want data within this range
-	Range     http_range.Range
-	HeaderRef http.Header
-	//total file size
-	Size int64
-}
-type errNeedRetry struct {
-	error
-}
-
-func (e *errNeedRetry) Unwrap() error {
-	return e.error
-}
-
-type multiReadCloser struct {
-	pos    int //current reader position, start from 0
-	maxPos int
-	curBuf *buffer.PipeBuffer
-	d      *downloader
-}
-
-func (mr *multiReadCloser) Read(p []byte) (n int, err error) {
-	if mr.curBuf == nil {
-		return 0, io.EOF
-	}
-	n, err = mr.curBuf.Read(p)
-	// log.Debugf("read_%d read current buffer, n=%d ,err=%+v", mr.rPos, n, err)
-	if err == io.EOF {
-		log.Debugf("read_%d finished current buffer", mr.pos)
-
-		mr.pos++
-		if mr.pos >= mr.maxPos {
-			return n, io.EOF
-		}
-		mr.curBuf = mr.d.finishBuf(mr.pos, mr.curBuf)
-		return n, nil
-	}
-	return n, err
-}
-
-func (mr *multiReadCloser) Close() error {
-	return mr.d.interrupt()
 }

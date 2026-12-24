@@ -18,6 +18,14 @@ import (
 )
 
 func Proxy(w http.ResponseWriter, r *http.Request, link *model.Link, file model.Obj) error {
+	// Players usually send an open-ended Range, including on the first read.
+	// A plain file download without a range retains normal priority.
+	if r.Method == http.MethodGet && r.Header.Get("Range") != "" {
+		switch utils.GetFileType(file.GetName()) {
+		case conf.VIDEO, conf.AUDIO:
+			r = r.WithContext(net.WithPlaybackRequest(r, link, file))
+		}
+	}
 	// if link.MFile != nil {
 	// 	attachHeader(w, file, link)
 	// 	http.ServeContent(w, r, file.GetName(), file.ModTime(), link.MFile)

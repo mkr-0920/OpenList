@@ -53,6 +53,13 @@ func (h *Handler) stripPrefix(p string) (string, int, error) {
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// The association token belongs only to this server. Strip it even for
+	// redirects and ineligible requests, before driver headers or caches see it.
+	playbackToken := r.Header.Get(net.PlaybackHeader)
+	if r.Header.Values(net.PlaybackHeader) != nil {
+		r = r.Clone(r.Context())
+		r.Header.Del(net.PlaybackHeader)
+	}
 	status, err := http.StatusBadRequest, errUnsupportedMethod
 	brw := newBufferedResponseWriter()
 	useBufferedWriter := true
@@ -65,7 +72,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case "GET", "HEAD", "POST":
 			useBufferedWriter = false
 			Writer := &common.WrittenResponseWriter{ResponseWriter: w}
-			status, err = h.handleGetHeadPost(Writer, r)
+			status, err = h.handleGetHeadPost(Writer, r, playbackToken)
 			if status != 0 && Writer.IsWritten() {
 				status = 0
 			}
@@ -220,7 +227,7 @@ func (h *Handler) handleOptions(w http.ResponseWriter, r *http.Request) (status 
 	return 0, nil
 }
 
-func (h *Handler) handleGetHeadPost(w http.ResponseWriter, r *http.Request) (status int, err error) {
+func (h *Handler) handleGetHeadPost(w http.ResponseWriter, r *http.Request, playbackToken string) (status int, err error) {
 	reqPath, status, err := h.stripPrefix(r.URL.Path)
 	if err != nil {
 		return status, err
@@ -253,7 +260,10 @@ func (h *Handler) handleGetHeadPost(w http.ResponseWriter, r *http.Request) (sta
 		return http.StatusMethodNotAllowed, nil
 	}
 	// Let ServeContent determine the Content-Type header.
-	storage, _ := fs.GetStorage(reqPath, &fs.GetStoragesArgs{})
+	storage, _, err := op.GetStorageAndActualPath(reqPath)
+	if err != nil {
+		return http.StatusNotFound, err
+	}
 	if storage.GetStorage().Webdav302() {
 		link, _, err := fs.Link(ctx, reqPath, model.LinkArgs{IP: utils.ClientIP(r), Header: r.Header, Redirect: true})
 		if err != nil {
@@ -272,19 +282,42 @@ func (h *Handler) handleGetHeadPost(w http.ResponseWriter, r *http.Request) (sta
 		}
 	}
 
-	link, _, err := fs.Link(ctx, reqPath, model.LinkArgs{Header: r.Header})
+	link, file, err := fs.Link(ctx, reqPath, model.LinkArgs{Header: r.Header})
 	if err != nil {
 		return http.StatusInternalServerError, err
 	}
 	defer link.Close()
-
-	// 本集头部若已在预取缓存中则走内存、其余回源;同时按已下发字节数跟踪播放进度,到达阈值后异步预取下一集
-	proxyLink := preload.Wrap(r, link, reqPath, fi)
-
-	if storage.GetStorage().ProxyRange {
-		proxyLink = common.ProxyRange(ctx, proxyLink, fi.GetSize())
+	if file.GetName() != fi.GetName() {
+		file = &model.ObjWrapName{Name: fi.GetName(), Obj: file}
 	}
-	err = common.Proxy(w, r, proxyLink, fi)
+
+	// ProxyRange replaces the URL-backed link with a RangeReader. Preserve the
+	// client headers it needs to identify and fetch the same representation.
+	proxyRange := link.Source.ProxyRange
+	if proxyRange {
+		ctx = context.WithValue(ctx, conf.RequestHeaderKey, r.Header)
+	}
+	if r.Method == http.MethodGet && link.DownloadPolicy.StableContent {
+		ctx = net.WithDownloadCacheKey(ctx, net.NewDownloadCacheKey(ctx, reqPath, file, link))
+	}
+	r = r.WithContext(ctx)
+	// 本集头部若已在预取缓存中则走内存、其余回源;同时按已下发字节数跟踪播放进度,到达阈值后异步预取下一集
+	proxyLink := preload.Wrap(r, link, reqPath, file, func(_ context.Context, nextPath string) bool {
+		nextMeta, err := op.GetNearestMeta(nextPath)
+		return (err == nil || errors.Is(errors.Cause(err), errs.MetaNotFound)) &&
+			common.CanAccess(user, nextMeta, nextPath, password)
+	})
+
+	// Attach only after preload has captured its separate background context.
+	if r.Method == http.MethodGet {
+		ctx = net.WithPlaybackSession(ctx, user, playbackToken, reqPath, link.Source.Driver)
+		r = r.WithContext(ctx)
+	}
+	// Use the provider that supplied this link, including on balanced mounts.
+	if proxyRange {
+		proxyLink = common.ProxyRange(ctx, proxyLink, file.GetSize())
+	}
+	err = common.Proxy(w, r, proxyLink, file)
 	if err != nil {
 		if statusCode, ok := errs.UnwrapOrSelf(err).(net.HttpStatusCodeError); ok {
 			return int(statusCode), err

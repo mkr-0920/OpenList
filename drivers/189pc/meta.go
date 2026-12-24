@@ -25,6 +25,7 @@ type Addition struct {
 	UploadMethod   string `json:"upload_method" type:"select" options:"stream,rapid,old" default:"stream"`
 	UploadThread   string `json:"upload_thread" default:"3" help:"1<=thread<=32"`
 	DownloadThread string `json:"download_thread" default:"8" help:"1<=thread<=128"`
+	driver.DownloadSettings
 	DownloadPartSize string `json:"download_part_size" default:"16" help:"Part size in MB, 1<=size<=64"`
 	PreloadEnabled bool   `json:"preload_enabled" default:"false" help:"WebDAV播放时预取下一集头部(需本机代理)"`
 	PreloadSize    string `json:"preload_size" default:"32" help:"预取大小(MB),1<=size<=256"`

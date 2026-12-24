@@ -26,16 +26,28 @@ func (f RangeReaderFunc) RangeRead(ctx context.Context, httpRange http_range.Ran
 	return f(ctx, httpRange)
 }
 
+func linkDownloader(link *model.Link) *net.Downloader {
+	d := net.NewDownloader()
+	d.PartSize = link.PartSize
+	d.Concurrency = link.Concurrency
+	p := link.DownloadPolicy
+	d.Driver = p.Driver
+	d.Adaptive = p.Adaptive
+	d.CacheStableContent = p.StableContent
+	d.MinConcurrency, d.MaxConcurrency = p.MinConcurrency, p.MaxConcurrency
+	if p.MaxConcurrency > 0 {
+		d.Concurrency = min(max(d.Concurrency, p.MinConcurrency), p.MaxConcurrency)
+	}
+	return d
+}
+
 func GetRangeReaderFromLink(size int64, link *model.Link) (model.RangeReaderIF, error) {
 	if link.RangeReader != nil {
 		if link.Concurrency < 1 && link.PartSize < 1 {
 			return link.RangeReader, nil
 		}
-		down := net.NewDownloader(func(d *net.Downloader) {
-			d.Concurrency = link.Concurrency
-			d.PartSize = link.PartSize
-			d.HttpClient = net.GetRangeReaderHttpRequestFunc(link.RangeReader)
-		})
+		down := linkDownloader(link)
+		down.HttpClient = net.GetRangeReaderHttpRequestFunc(link.RangeReader)
 		rangeReader := func(ctx context.Context, httpRange http_range.Range) (io.ReadCloser, error) {
 			return down.Download(ctx, &net.HttpRequestParams{
 				Range: httpRange,
@@ -51,32 +63,41 @@ func GetRangeReaderFromLink(size int64, link *model.Link) (model.RangeReaderIF, 
 	}
 
 	if link.Concurrency > 0 || link.PartSize > 0 {
-		down := net.NewDownloader(func(d *net.Downloader) {
-			d.Concurrency = link.Concurrency
-			d.PartSize = link.PartSize
-			d.HttpClient = func(ctx context.Context, params *net.HttpRequestParams) (*http.Response, error) {
-				if ServerDownloadLimit == nil {
-					return net.DefaultHttpRequestFunc(ctx, params)
-				}
-				resp, err := net.DefaultHttpRequestFunc(ctx, params)
-				if err == nil && resp.Body != nil {
-					resp.Body = &RateLimitReader{
-						Ctx:     ctx,
-						Reader:  resp.Body,
-						Limiter: ServerDownloadLimit,
-					}
-				}
-				return resp, err
+		down := linkDownloader(link)
+		down.HttpClient = func(ctx context.Context, params *net.HttpRequestParams) (*http.Response, error) {
+			if ServerDownloadLimit == nil {
+				return net.DefaultHttpRequestFunc(ctx, params)
 			}
-		})
+			resp, err := net.DefaultHttpRequestFunc(ctx, params)
+			if err == nil && resp.Body != nil {
+				resp.Body = &RateLimitReader{
+					Ctx:     ctx,
+					Reader:  resp.Body,
+					Limiter: ServerDownloadLimit,
+				}
+			}
+			return resp, err
+		}
 		rangeReader := func(ctx context.Context, httpRange http_range.Range) (io.ReadCloser, error) {
 			requestHeader, _ := ctx.Value(conf.RequestHeaderKey).(http.Header)
 			header := net.ProcessHeader(requestHeader, link.Header)
-			return down.Download(ctx, &net.HttpRequestParams{
+			// Range readers can be shared by concurrent seeks. Capture request headers per read.
+			reader := *down
+			if link.Refresh != nil {
+				reader.Refresh = func(ctx context.Context, url string, status int) (string, http.Header, error) {
+					fresh, overrides, err := link.Refresh(ctx, url, status)
+					if err != nil {
+						return "", nil, err
+					}
+					return fresh, net.ProcessHeader(requestHeader, overrides), nil
+				}
+			}
+			return reader.Download(ctx, &net.HttpRequestParams{
 				Range:     httpRange,
 				Size:      size,
 				URL:       link.URL,
 				HeaderRef: header,
+				CacheKey:  net.LinkDownloadCacheKey(ctx, link),
 			})
 		}
 		return RangeReaderFunc(rangeReader), nil

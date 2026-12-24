@@ -1,6 +1,8 @@
 package server
 
 import (
+	"net/http"
+
 	"github.com/OpenListTeam/OpenList/v4/cmd/flags"
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
 	"github.com/OpenListTeam/OpenList/v4/internal/message"
@@ -106,7 +108,16 @@ func Init(e *gin.Engine) {
 	fsAndShare(api.Group("/fs", middlewares.Auth(true)))
 	_task(auth.Group("/task", middlewares.AuthNotGuest))
 	_sharing(auth.Group("/share", middlewares.AuthNotGuest))
+	playback := api.Group("/playback", playbackLogin, middlewares.Auth(false), middlewares.AuthNotGuest, func(c *gin.Context) {
+		c.Header("Cache-Control", "no-store")
+	})
+	playback.GET("/capabilities", handles.PlaybackCapabilities)
+	playback.POST("/start", handles.PlaybackStart)
+	playback.POST("/heartbeat", handles.PlaybackHeartbeat)
+	playback.GET("/stats", handles.PlaybackStats)
+	playback.POST("/stop", handles.PlaybackStop)
 	admin(auth.Group("/admin", middlewares.AuthAdmin))
+	api.GET("/admin/playback/sessions", playbackLogin, middlewares.Auth(false), middlewares.AuthAdmin, handles.PlaybackSessions)
 	if flags.Debug || flags.Dev {
 		debug(g.Group("/debug"))
 	}
@@ -115,7 +126,16 @@ func Init(e *gin.Engine) {
 	})
 }
 
+func playbackLogin(c *gin.Context) {
+	if c.GetHeader("Authorization") == "" {
+		common.ErrorStrResp(c, "Login is required for playback sessions", http.StatusUnauthorized)
+	}
+}
+
 func admin(g *gin.RouterGroup) {
+	g.GET("/downloads/active", handles.ActiveDownloads)
+	g.GET("/downloads/cache", handles.DownloadCache)
+	g.POST("/downloads/cache/clear", handles.ClearDownloadCache)
 	meta := g.Group("/meta")
 	meta.GET("/list", handles.ListMetas)
 	meta.GET("/get", handles.GetMeta)

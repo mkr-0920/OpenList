@@ -234,7 +234,9 @@ func Link(ctx context.Context, storage driver.Driver, path string, args model.Li
 	if mode == -1 {
 		mode = storage.(driver.LinkCacheModeResolver).ResolveLinkCacheMode(path)
 	}
-	typeKey := args.Type
+	source := storage.GetStorage()
+	// Balanced mounts share a logical path, not provider-bound download URLs.
+	typeKey := source.MountPath + "\x00" + args.Type
 	if mode&driver.LinkCacheIP != 0 {
 		typeKey += "/" + args.IP
 	}
@@ -242,16 +244,43 @@ func Link(ctx context.Context, storage driver.Driver, path string, args model.Li
 		typeKey += "/" + args.Header.Get("User-Agent")
 	}
 	key := Key(storage, path)
+	var file model.Obj
+	getFile := func() error {
+		if file == nil {
+			var err error
+			file, err = GetUnwrap(ctx, storage, path)
+			if err != nil {
+				return errors.WithMessage(err, "failed to get file")
+			}
+		}
+		return nil
+	}
+	validate := func(ol *objWithLink) (bool, error) {
+		if !ol.matchesSource(source) {
+			return false, nil
+		}
+		if !ol.link.DownloadPolicy.StableContent {
+			return true, nil
+		}
+		if err := getFile(); err != nil {
+			return false, err
+		}
+		return sameDownloadFile(ol.obj, file), nil
+	}
 	if ol, exists := Cache.linkCache.GetType(key, typeKey); exists {
-		if ol.acquire() {
+		valid, err := validate(ol)
+		if err != nil {
+			return nil, nil, err
+		}
+		if valid && ol.acquire() {
 			return ol.link, ol.obj, nil
 		}
 	}
 
 	fn := func() (*objWithLink, error) {
-		file, err := GetUnwrap(ctx, storage, path)
-		if err != nil {
-			return nil, errors.WithMessage(err, "failed to get file")
+		modified := source.Modified
+		if err := getFile(); err != nil {
+			return nil, err
 		}
 		if file.IsDir() {
 			return nil, errors.WithStack(errs.NotFile)
@@ -261,15 +290,13 @@ func Link(ctx context.Context, storage driver.Driver, path string, args model.Li
 		if err != nil {
 			return nil, errors.Wrapf(err, "failed get link")
 		}
+		link.Source, link.SourceModified = source, modified
 		ol, err := admitLink(link, file)
 		if err != nil {
 			return nil, err
 		}
-		if ol.policy.expiration != nil {
-			Cache.linkCache.SetTypeWithTTL(key, typeKey, ol, *ol.policy.expiration)
-		} else {
-			Cache.linkCache.SetTypeWithExpirable(key, typeKey, ol, &link.SyncClosers)
-		}
+		installLinkRefresh(storage, path, args, key, typeKey, ol)
+		Cache.linkCache.SetTypeWithExpirable(key, typeKey, ol, ol.cacheExpiration())
 		return ol, nil
 	}
 	for {
@@ -277,9 +304,15 @@ func Link(ctx context.Context, storage driver.Driver, path string, args model.Li
 		if err != nil {
 			return nil, nil, err
 		}
-		if ol.acquire() {
+		valid, err := validate(ol)
+		if err != nil {
+			return nil, nil, err
+		}
+		if valid && ol.acquire() {
 			return ol.link, ol.obj, nil
 		}
+		// If a concurrent caller signed an older version, resolve before retrying.
+		file = nil
 	}
 }
 

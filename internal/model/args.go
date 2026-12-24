@@ -25,17 +25,30 @@ type LinkArgs struct {
 	Redirect bool
 }
 
+// DownloadPolicy contains only public driver metadata, never mount paths or URLs.
+type DownloadPolicy struct {
+	Driver                         string
+	StableContent                  bool
+	Adaptive                       bool
+	MinConcurrency, MaxConcurrency int
+}
+
 type Link struct {
 	URL         string        `json:"url"`    // most common way
 	Header      http.Header   `json:"header"` // needed header (for url)
 	RangeReader RangeReaderIF `json:"-"`      // recommended way if can't use URL
 
+	Source         *Storage  `json:"-"` // resolved provider instance of this link
+	SourceModified time.Time `json:"-"` // configuration version when the link was opened
+
 	Expiration *time.Duration // local cache expiration; not transferred by Clone
 
 	//for accelerating request, use multi-thread downloading
-	Concurrency   int   `json:"concurrency"`
-	PartSize      int   `json:"part_size"`
-	ContentLength int64 `json:"content_length"` // 转码视频、缩略图
+	Concurrency    int                                                             `json:"concurrency"`
+	DownloadPolicy DownloadPolicy                                                  `json:"-"`
+	Refresh        func(context.Context, string, int) (string, http.Header, error) `json:"-"`
+	PartSize       int                                                             `json:"part_size"`
+	ContentLength  int64                                                           `json:"content_length"` // 转码视频、缩略图
 
 	// WebDAV 播放时预取下一集头部使用:PreloadSize 为要预取的字节数(0=关闭),
 	// PreloadDuration 为要预取的播放时长秒数(0=按大小预取),优先于 PreloadSize,
@@ -56,9 +69,13 @@ type Link struct {
 func (l *Link) Clone() *Link {
 	return &Link{
 		URL:              l.URL,
+		Source:           l.Source,
+		SourceModified:   l.SourceModified,
 		Header:           l.Header,
 		RangeReader:      l.RangeReader,
 		Concurrency:      l.Concurrency,
+		DownloadPolicy:   l.DownloadPolicy,
+		Refresh:          l.Refresh,
 		PartSize:         l.PartSize,
 		ContentLength:    l.ContentLength,
 		PreloadSize:      l.PreloadSize,

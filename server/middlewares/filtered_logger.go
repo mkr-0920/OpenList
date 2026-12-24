@@ -89,11 +89,12 @@ func skiperDecider(c *gin.Context) bool {
 	return false
 }
 
-func FilteredLogger() gin.HandlerFunc {
+func FilteredLogger(skipPaths ...string) gin.HandlerFunc {
 	initFilterList()
 
 	return gin.LoggerWithConfig(gin.LoggerConfig{
-		Output: log.StandardLogger().Out,
-		Skip:   skiperDecider,
+		Output:    log.StandardLogger().Out,
+		Skip:      skiperDecider,
+		SkipPaths: skipPaths,
 	})
 }

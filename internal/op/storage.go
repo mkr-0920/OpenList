@@ -237,15 +237,16 @@ func UpdateStorage(ctx context.Context, storage model.Storage) error {
 		return nil
 	}
 	storageDriver, err := GetStorageByMountPath(oldStorage.MountPath)
-	if oldStorage.MountPath != storage.MountPath {
-		// mount path renamed, need to drop the storage
-		storagesMap.Delete(oldStorage.MountPath)
-		Cache.DeleteDirectoryTree(storageDriver, "/")
-		Cache.InvalidateStorageDetails(storageDriver)
-	}
 	if err != nil {
 		return errors.WithMessage(err, "failed get storage driver")
 	}
+	if oldStorage.MountPath != storage.MountPath {
+		// mount path renamed, need to drop the storage
+		storagesMap.Delete(oldStorage.MountPath)
+	}
+	// Changes on the same mount can also point at a different remote directory.
+	Cache.DeleteDirectoryTree(storageDriver, "/")
+	Cache.InvalidateStorageDetails(storageDriver)
 	err = storageDriver.Drop(ctx)
 	if err != nil {
 		return errors.Wrapf(err, "failed drop storage")

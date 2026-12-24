@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path"
 	"strconv"
 	"sync"
 	"time"
@@ -98,10 +99,12 @@ func Start() {
 	r := gin.New()
 
 	// gin log
+	// The stats query contains a private association token.
+	playbackStatsPath := path.Join(conf.URL.Path, "/api/playback/stats")
 	if conf.Conf.Log.Filter.Enable {
-		r.Use(middlewares.FilteredLogger())
+		r.Use(middlewares.FilteredLogger(playbackStatsPath))
 	} else {
-		r.Use(gin.LoggerWithWriter(log.StandardLogger().Out))
+		r.Use(gin.LoggerWithWriter(log.StandardLogger().Out, playbackStatsPath))
 	}
 	r.Use(gin.RecoveryWithWriter(log.StandardLogger().Out))
 

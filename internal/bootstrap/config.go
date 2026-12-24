@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/cmd/flags"
 	"github.com/OpenListTeam/OpenList/v4/drivers/base"
@@ -102,6 +103,11 @@ func InitConfig() {
 	} else if conf.Conf.MaxConcurrency > 0 {
 		net.DefaultConcurrencyLimit = &net.ConcurrencyLimit{Limit: uint32(conf.Conf.MaxConcurrency)}
 	}
+
+	net.InitDownloadCache(
+		min(max(0, int64(conf.Conf.DownloadCacheCapacityMiB)), math.MaxInt64>>20)<<20,
+		time.Duration(min(max(0, int64(conf.Conf.DownloadCacheTTLSeconds)), math.MaxInt64/int64(time.Second)))*time.Second,
+	)
 
 	memStat, _ := mem.VirtualMemory()
 	if memStat != nil {

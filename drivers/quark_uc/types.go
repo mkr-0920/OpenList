@@ -1,6 +1,7 @@
 package quark
 
 import (
+	"sync/atomic"
 	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
@@ -47,10 +48,10 @@ type File struct {
 
 	// md5 不在 /file/sort 的响应里，由 getDownloadLink 从 /file/download 回填，
 	// 供跨网盘复制时的秒传探测使用。
-	md5 string
+	md5 atomic.Pointer[string]
 }
 
-func fileToObj(f File) *model.Object {
+func fileToObj(f *File) *model.Object {
 	return &model.Object{
 		ID:       f.Fid,
 		Name:     f.FileName,
@@ -82,10 +83,10 @@ func (f *File) IsDir() bool {
 }
 
 func (f *File) GetHash() utils.HashInfo {
-	if f.md5 == "" {
-		return utils.HashInfo{}
+	if md5 := f.md5.Load(); md5 != nil {
+		return utils.NewHashInfo(utils.MD5, *md5)
 	}
-	return utils.NewHashInfo(utils.MD5, f.md5)
+	return utils.HashInfo{}
 }
 
 func (f *File) GetID() string {

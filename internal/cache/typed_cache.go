@@ -43,6 +43,16 @@ func (c *TypedCache[T]) SetTypeWithExpirable(key, typeKey string, value T, exp E
 	}
 }
 
+// ReplaceType updates an existing entry only if it still matches the caller's snapshot.
+func (c *TypedCache[T]) ReplaceType(key, typeKey string, match func(T) bool, value T, exp Expirable) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entries := c.entries[key]
+	if entry := entries[typeKey]; entry != nil && match(entry.data) {
+		entries[typeKey] = &CacheEntry[T]{data: value, Expirable: exp}
+	}
+}
+
 func (c *TypedCache[T]) GetType(key, typeKey string) (T, bool) {
 	c.mu.RLock()
 	cache, exists := c.entries[key]

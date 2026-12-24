@@ -99,7 +99,7 @@ func (d *QuarkOrUC) Drop(ctx context.Context) error {
 }
 
 func (d *QuarkOrUC) List(ctx context.Context, dir model.Obj, args model.ListArgs) ([]model.Obj, error) {
-	files, err := d.GetFiles(dir.GetID())
+	files, err := d.getFiles(ctx, dir.GetID())
 	if err != nil {
 		return nil, err
 	}
@@ -108,13 +108,16 @@ func (d *QuarkOrUC) List(ctx context.Context, dir model.Obj, args model.ListArgs
 }
 
 func (d *QuarkOrUC) Link(ctx context.Context, file model.Obj, args model.LinkArgs) (*model.Link, error) {
-	f := file.(*File)
-
-	if d.UseTransCodingAddress && d.config.Name == "Quark" && f.Category == 1 && f.Size > 0 {
+	if !d.CanRefreshLink(file) {
 		return d.getTranscodingLink(file)
 	}
 
-	return d.getDownloadLink(file)
+	return d.getDownloadLink(ctx, file)
+}
+
+func (d *QuarkOrUC) CanRefreshLink(file model.Obj) bool {
+	f := file.(*File)
+	return !(d.UseTransCodingAddress && d.config.Name == "Quark" && f.Category == 1 && f.Size > 0)
 }
 
 func (d *QuarkOrUC) MakeDir(ctx context.Context, parentDir model.Obj, dirName string) error {

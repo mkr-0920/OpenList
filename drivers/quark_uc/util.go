@@ -68,6 +68,10 @@ func (d *QuarkOrUC) request(pathname string, method string, callback base.ReqCal
 }
 
 func (d *QuarkOrUC) GetFiles(parent string) ([]model.Obj, error) {
+	return d.getFiles(context.Background(), parent)
+}
+
+func (d *QuarkOrUC) getFiles(ctx context.Context, parent string) ([]model.Obj, error) {
 	files := make([]model.Obj, 0)
 	page := 1
 	size := 100
@@ -85,20 +89,21 @@ func (d *QuarkOrUC) GetFiles(parent string) ([]model.Obj, error) {
 		query["_page"] = strconv.Itoa(page)
 		var resp SortResp
 		_, err := d.request("/file/sort", http.MethodGet, func(req *resty.Request) {
-			req.SetQueryParams(query)
+			req.SetContext(ctx).SetQueryParams(query)
 		}, &resp)
 		if err != nil {
 			return nil, err
 		}
-		for _, file := range resp.Data.List {
+		for i := range resp.Data.List {
+			file := &resp.Data.List[i]
 			file.FileName = html.UnescapeString(file.FileName)
 			if d.OnlyListVideoFile {
 				// 开启后 只列出视频文件和文件夹
 				if file.IsDir() || file.Category == 1 {
-					files = append(files, &file)
+					files = append(files, file)
 				}
 			} else {
-				files = append(files, &file)
+				files = append(files, file)
 			}
 		}
 
@@ -137,14 +142,14 @@ func decodeQuarkMd5(s string) string {
 	return ""
 }
 
-func (d *QuarkOrUC) getDownloadLink(file model.Obj) (*model.Link, error) {
+func (d *QuarkOrUC) getDownloadLink(ctx context.Context, file model.Obj) (*model.Link, error) {
 	data := base.Json{
 		"fids": []string{file.GetID()},
 	}
 	var resp DownResp
 	ua := d.conf.ua
 	_, err := d.request("/file/download", http.MethodPost, func(req *resty.Request) {
-		req.SetHeader("User-Agent", ua).
+		req.SetContext(ctx).SetHeader("User-Agent", ua).
 			SetBody(data)
 	}, &resp)
 	if err != nil {
@@ -156,10 +161,14 @@ func (d *QuarkOrUC) getDownloadLink(file model.Obj) (*model.Link, error) {
 
 	// /file/download 会返回 md5，而列表接口 /file/sort 不会。回填到 File 上，
 	// 跨网盘复制时目标驱动即可直接拿到 hash 做秒传，省掉一次全量下载。
-	if f, ok := file.(*File); ok && f.md5 == "" {
-		f.md5 = decodeQuarkMd5(resp.Data[0].Md5)
+	if f, ok := file.(*File); ok && f.md5.Load() == nil {
+		if md5 := decodeQuarkMd5(resp.Data[0].Md5); md5 != "" {
+			f.md5.CompareAndSwap(nil, &md5)
+		}
 	}
 
+	policy := d.DownloadSettings.Policy(d.Config().Name, 32)
+	policy.StableContent = true
 	return &model.Link{
 		URL: resp.Data[0].DownloadUrl,
 		Header: http.Header{
@@ -168,6 +177,7 @@ func (d *QuarkOrUC) getDownloadLink(file model.Obj) (*model.Link, error) {
 			"User-Agent": []string{ua},
 		},
 		Concurrency:     d.downloadThread,
+		DownloadPolicy:  policy,
 		PartSize:        d.downloadPartSize * utils.MB,
 		PreloadSize:     d.preloadSize * utils.MB,
 		PreloadDuration: d.preloadDuration,
@@ -199,6 +209,7 @@ func (d *QuarkOrUC) getTranscodingLink(file model.Obj) (*model.Link, error) {
 				URL:             info.VideoInfo.URL,
 				ContentLength:   info.VideoInfo.Size,
 				Concurrency:     d.downloadThread,
+				DownloadPolicy:  d.DownloadSettings.Policy(d.Config().Name, 32),
 				PartSize:        d.downloadPartSize * utils.MB,
 				PreloadSize:     d.preloadSize * utils.MB,
 				PreloadDuration: d.preloadDuration,

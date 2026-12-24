@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/OpenListTeam/OpenList/v4/internal/conf"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
 	"github.com/OpenListTeam/OpenList/v4/pkg/http_range"
 )
@@ -19,8 +20,8 @@ func resetStore(t *testing.T) {
 	t.Helper()
 	mu.Lock()
 	defer mu.Unlock()
-	store = map[string]*entry{}
-	scheduled = map[string]time.Time{}
+	store = map[preloadKey]*entry{}
+	scheduled = map[preloadKey]time.Time{}
 	totalBytes = 0
 }
 
@@ -43,7 +44,7 @@ func age(t *testing.T, key string, d time.Duration) {
 	t.Helper()
 	mu.Lock()
 	defer mu.Unlock()
-	e, ok := store[key]
+	e, ok := store[preloadKey{path: key}]
 	if !ok {
 		t.Fatalf("no entry %q to age", key)
 	}
@@ -55,25 +56,25 @@ func age(t *testing.T, key string, d time.Duration) {
 func TestStoreAccounting(t *testing.T) {
 	resetStore(t)
 
-	put("a", newEntry(100, 0, 1000))
-	put("b", newEntry(200, 50, 2000))
+	put(preloadKey{path: "a"}, newEntry(100, 0, 1000))
+	put(preloadKey{path: "b"}, newEntry(200, 50, 2000))
 	if n, b := snapshot(); n != 2 || b != 350 {
 		t.Fatalf("after 2 puts: entries=%d bytes=%d, want 2/350", n, b)
 	}
 
-	drop("a")
+	drop(preloadKey{path: "a"})
 	if n, b := snapshot(); n != 1 || b != 250 {
 		t.Fatalf("after drop: entries=%d bytes=%d, want 1/250", n, b)
 	}
 
-	drop("a") // dropping a missing key must be a no-op
+	drop(preloadKey{path: "a"}) // dropping a missing key must be a no-op
 	if n, b := snapshot(); n != 1 || b != 250 {
 		t.Fatalf("after redundant drop: entries=%d bytes=%d, want 1/250", n, b)
 	}
 
 	// Overwriting a key must not double-subtract the old size: the old entry is
 	// removed from the map before the eviction loop can pick it as "oldest".
-	put("b", newEntry(10, 0, 2000))
+	put(preloadKey{path: "b"}, newEntry(10, 0, 2000))
 	if n, b := snapshot(); n != 1 || b != 10 {
 		t.Fatalf("after overwrite: entries=%d bytes=%d, want 1/10", n, b)
 	}
@@ -82,10 +83,10 @@ func TestStoreAccounting(t *testing.T) {
 func TestPutReclaimsExpiredEntries(t *testing.T) {
 	resetStore(t)
 
-	put("stale", newEntry(100, 0, 1000))
+	put(preloadKey{path: "stale"}, newEntry(100, 0, 1000))
 	age(t, "stale", 2*entryTTL)
 
-	put("fresh", newEntry(10, 0, 2000))
+	put(preloadKey{path: "fresh"}, newEntry(10, 0, 2000))
 	if n, b := snapshot(); n != 1 || b != 10 {
 		t.Fatalf("expired entry still counted: entries=%d bytes=%d, want 1/10", n, b)
 	}
@@ -93,11 +94,11 @@ func TestPutReclaimsExpiredEntries(t *testing.T) {
 
 func TestLookupRejectsExpiredAndResized(t *testing.T) {
 	resetStore(t)
-	put("k", newEntry(10, 0, 500))
-	if lookup("k", 500) == nil {
+	put(preloadKey{path: "k"}, newEntry(10, 0, 500))
+	if lookup(preloadKey{path: "k"}, 500) == nil {
 		t.Fatal("fresh entry of matching size should hit")
 	}
-	if lookup("k", 999) != nil {
+	if lookup(preloadKey{path: "k"}, 999) != nil {
 		t.Fatal("size mismatch should miss")
 	}
 	if n, b := snapshot(); n != 0 || b != 0 {
@@ -105,9 +106,9 @@ func TestLookupRejectsExpiredAndResized(t *testing.T) {
 	}
 
 	resetStore(t)
-	put("k", newEntry(10, 0, 500))
+	put(preloadKey{path: "k"}, newEntry(10, 0, 500))
 	age(t, "k", 2*entryTTL)
-	if lookup("k", 500) != nil {
+	if lookup(preloadKey{path: "k"}, 500) != nil {
 		t.Fatal("expired entry should miss")
 	}
 	if n, b := snapshot(); n != 0 || b != 0 {
@@ -121,15 +122,15 @@ func TestPutEvictsOldestUnderCap(t *testing.T) {
 	maxTotalBytes = 250
 	defer func() { maxTotalBytes = restore }()
 
-	put("oldest", newEntry(100, 0, 1))
+	put(preloadKey{path: "oldest"}, newEntry(100, 0, 1))
 	age(t, "oldest", time.Minute)
-	put("newer", newEntry(100, 0, 2))
+	put(preloadKey{path: "newer"}, newEntry(100, 0, 2))
 
-	put("incoming", newEntry(100, 0, 3)) // 300 > 250, one must go
+	put(preloadKey{path: "incoming"}, newEntry(100, 0, 3)) // 300 > 250, one must go
 	mu.Lock()
-	_, oldestKept := store["oldest"]
-	_, newerKept := store["newer"]
-	_, incomingKept := store["incoming"]
+	_, oldestKept := store[preloadKey{path: "oldest"}]
+	_, newerKept := store[preloadKey{path: "newer"}]
+	_, incomingKept := store[preloadKey{path: "incoming"}]
 	mu.Unlock()
 	if oldestKept {
 		t.Error("oldest entry should have been evicted")
@@ -144,20 +145,20 @@ func TestPutEvictsOldestUnderCap(t *testing.T) {
 
 func TestMarkScheduledCooldownAndGC(t *testing.T) {
 	resetStore(t)
-	if !markScheduled("p") {
+	if !markScheduled(preloadKey{path: "p"}) {
 		t.Fatal("first schedule should be allowed")
 	}
-	if markScheduled("p") {
+	if markScheduled(preloadKey{path: "p"}) {
 		t.Fatal("second schedule within cooldown should be refused")
 	}
 
 	// a key past the cooldown window is collected rather than accumulating
 	mu.Lock()
-	scheduled["ancient"] = time.Now().Add(-10 * scheduleCool)
+	scheduled[preloadKey{path: "ancient"}] = time.Now().Add(-10 * scheduleCool)
 	mu.Unlock()
-	markScheduled("q")
+	markScheduled(preloadKey{path: "q"})
 	mu.Lock()
-	_, stillThere := scheduled["ancient"]
+	_, stillThere := scheduled[preloadKey{path: "ancient"}]
 	mu.Unlock()
 	if stillThere {
 		t.Error("stale scheduled key was not garbage-collected")
@@ -284,6 +285,53 @@ func TestRangeReadWithNothingCached(t *testing.T) {
 	}
 }
 
+func TestPlaybackFallsBackAtFirstMissingByte(t *testing.T) {
+	resetStore(t)
+	const total = 128
+	full := content(total)
+	cloud := &fakeCloud{data: full}
+	key := preloadKey{path: "/promoted-failure.mp4"}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f := &prefetch{ctx: ctx, cancel: cancel, cancelTail: cancel,
+		head: newPrefetchSpan(0, 64), tail: newPrefetchSpan(total, total)}
+	f.head.data, f.head.written = full[:16], 16
+	mu.Lock()
+	fetching[key] = f
+	mu.Unlock()
+	t.Cleanup(func() {
+		mu.Lock()
+		delete(fetching, key)
+		mu.Unlock()
+	})
+	rd := &reader{cacheKey: key, total: total, tailStart: total, cloud: cloud}
+	rc, err := rd.RangeRead(ctx, http_range.Range{Start: 0, Length: 96})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rc.Close()
+	got := make([]byte, 16)
+	if _, err := io.ReadFull(rc, got); err != nil || !bytes.Equal(got, full[:16]) {
+		t.Fatalf("buffered prefix: bytes=%v err=%v", got, err)
+	}
+	select {
+	case <-f.head.promoted:
+	default:
+		t.Fatal("playback did not promote the incomplete span")
+	}
+	mu.Lock()
+	f.head.finishLocked()
+	f.tail.finishLocked()
+	mu.Unlock()
+	suffix, err := io.ReadAll(rc)
+	if err != nil || !bytes.Equal(suffix, full[16:96]) {
+		t.Fatalf("origin fallback: length=%d err=%v", len(suffix), err)
+	}
+	if reqs := cloud.requests(); len(reqs) != 2 || reqs[0].Start != 16 || reqs[1].Start != 64 {
+		t.Fatalf("origin fallback refetched the buffered prefix: %+v", reqs)
+	}
+}
+
 // ---- trigger ----
 
 // stubPreload swaps the prefetch entry point and reports fired paths.
@@ -301,13 +349,15 @@ func stubPreload(t *testing.T) chan string {
 
 func newTriggerReader(path string, total int64, trigger int, cloud *fakeCloud) *reader {
 	rd := &reader{
-		tailStart: total,
-		total:     total,
-		cloud:     cloud,
-		reqPath:   path,
-		curName:   "cur.mp4",
-		headSize:  8,
-		trigger:   trigger,
+		tailStart:   total,
+		total:       total,
+		cloud:       cloud,
+		reqPath:     path,
+		cacheKey:    preloadKey{path: path},
+		prefetchCtx: context.Background(),
+		curName:     "cur.mp4",
+		headSize:    8,
+		trigger:     trigger,
 	}
 	rd.armed.Store(true)
 	return rd
@@ -468,29 +518,47 @@ func TestTriggerRearmsAfterFailure(t *testing.T) {
 
 func TestWrapOnlyTouchesPreloadableVideos(t *testing.T) {
 	resetStore(t)
-	get := httptest.NewRequest(http.MethodGet, "/x", nil)
-	on := &model.Link{URL: "http://example.invalid/x", PreloadSize: 1 << 20}
-	video := &model.Object{Name: "ep01.mp4", Size: 1000}
+	get := authorizedPreloadRequest()
+	on := &model.Link{URL: "http://example.invalid/x", PreloadSize: 1 << 20, Source: &model.Storage{}, DownloadPolicy: model.DownloadPolicy{StableContent: true}}
+	video := &model.Object{ID: "ep01", Name: "ep01.mp4", Size: 1000, Modified: time.Now()}
 
-	if got := Wrap(get, on, "/ep01.txt", &model.Object{Name: "ep01.txt", Size: 1000}); got != on {
+	if got := Wrap(get, on, "/ep01.txt", &model.Object{Name: "ep01.txt", Size: 1000}, nil); got != on {
 		t.Error("non-video should be returned unwrapped")
 	}
-	if got := Wrap(get, on, "/dir", &model.Object{Name: "dir.mp4", Size: 1000, IsFolder: true}); got != on {
+	if got := Wrap(get, on, "/dir", &model.Object{Name: "dir.mp4", Size: 1000, IsFolder: true}, nil); got != on {
 		t.Error("directory should be returned unwrapped")
 	}
-	if got := Wrap(get, on, "/empty.mp4", &model.Object{Name: "empty.mp4", Size: 0}); got != on {
+	if got := Wrap(get, on, "/empty.mp4", &model.Object{Name: "empty.mp4", Size: 0}, nil); got != on {
 		t.Error("zero-size file should be returned unwrapped")
 	}
 	off := &model.Link{URL: "http://example.invalid/x"}
-	if got := Wrap(get, off, "/ep01.mp4", video); got != off {
+	if got := Wrap(get, off, "/ep01.mp4", video, nil); got != off {
 		t.Error("PreloadSize=0 should be returned unwrapped")
 	}
 	head := httptest.NewRequest(http.MethodHead, "/x", nil)
-	if got := Wrap(head, on, "/ep01.mp4", video); got != on {
+	if got := Wrap(head, on, "/ep01.mp4", video, nil); got != on {
 		t.Error("HEAD should be returned unwrapped")
 	}
+	for _, tc := range []struct {
+		name   string
+		size   int64
+		stable bool
+	}{
+		{"transcode with the same length", video.Size, false},
+		{"alternate length", video.Size + 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			link := &model.Link{
+				URL: on.URL, Source: on.Source, PreloadSize: on.PreloadSize,
+				ContentLength: tc.size, DownloadPolicy: model.DownloadPolicy{StableContent: tc.stable},
+			}
+			if got := Wrap(get, link, "/ep01.mp4", video, nil); got != link {
+				t.Fatal("alternate representation must bypass episode preload")
+			}
+		})
+	}
 
-	wrapped := Wrap(get, on, "/ep01.mp4", video)
+	wrapped := Wrap(get, on, "/ep01.mp4", video, nil)
 	if wrapped == on {
 		t.Fatal("preload-enabled video should be wrapped")
 	}
@@ -508,13 +576,14 @@ func TestWrapHitSurvivesDrop(t *testing.T) {
 	resetStore(t)
 	const total = 1000
 	full := content(total)
-	put("/ep02.mp4", &entry{head: full[:200], tailStart: total, total: total})
+	get := authorizedPreloadRequest()
+	on := &model.Link{URL: "http://example.invalid/x", PreloadSize: 200, PreloadTrigger: 99, Source: &model.Storage{}, DownloadPolicy: model.DownloadPolicy{StableContent: true}}
+	video := &model.Object{ID: "ep02", Name: "ep02.mp4", Size: total, Modified: time.Now()}
+	key, _ := preloadVariant(get.Context(), "/ep02.mp4", video, on, get.Header)
+	put(key, &entry{head: full[:200], tailStart: total, total: total})
+	wrapped := Wrap(get, on, "/ep02.mp4", video, nil)
 
-	get := httptest.NewRequest(http.MethodGet, "/x", nil)
-	on := &model.Link{URL: "http://example.invalid/x", PreloadSize: 200, PreloadTrigger: 99}
-	wrapped := Wrap(get, on, "/ep02.mp4", &model.Object{Name: "ep02.mp4", Size: total})
-
-	drop("/ep02.mp4") // as the next episode gets cached
+	drop(key) // as the next episode gets cached
 	if n, _ := snapshot(); n != 0 {
 		t.Fatal("entry should be gone from the store")
 	}
@@ -608,4 +677,9 @@ func TestResolveHeadBytesCapsAtHalfTheStore(t *testing.T) {
 	if want := int64(256 * mb); got != want {
 		t.Errorf("capped size = %dMB, want %dMB", got>>20, want>>20)
 	}
+}
+
+func authorizedPreloadRequest() *http.Request {
+	r := httptest.NewRequest(http.MethodGet, "/x", nil)
+	return r.WithContext(context.WithValue(r.Context(), conf.UserKey, &model.User{ID: 1, Role: model.ADMIN}))
 }

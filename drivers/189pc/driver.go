@@ -191,6 +191,10 @@ func (y *Cloud189PC) List(ctx context.Context, dir model.Obj, args model.ListArg
 	return y.getFiles(ctx, dir.GetID(), y.isFamily())
 }
 
+func (y *Cloud189PC) CanRefreshLink(model.Obj) bool {
+	return true
+}
+
 func (y *Cloud189PC) Link(ctx context.Context, file model.Obj, args model.LinkArgs) (*model.Link, error) {
 	var downloadUrl struct {
 		URL string `json:"fileDownloadUrl"`
@@ -232,12 +236,15 @@ func (y *Cloud189PC) Link(ctx context.Context, file model.Obj, args model.LinkAr
 		downloadUrl.URL = res.Header().Get("location")
 	}
 
+	policy := y.DownloadSettings.Policy(y.Config().Name, 128)
+	policy.StableContent = true
 	like := &model.Link{
 		URL: downloadUrl.URL,
 		Header: http.Header{
 			"User-Agent": []string{base.UserAgent},
 		},
 		Concurrency:     y.downloadThread,
+		DownloadPolicy:  policy,
 		PartSize:        y.downloadPartSize * 1024 * 1024,
 		PreloadSize:     y.preloadSize * 1024 * 1024,
 		PreloadTrigger:  y.preloadTrigger,

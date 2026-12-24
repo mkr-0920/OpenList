@@ -13,6 +13,7 @@ type Addition struct {
 	UseTransCodingAddress bool   `json:"use_transcoding_address" help:"You can watch the transcoded video and support 302 redirection" required:"true" default:"false"`
 	OnlyListVideoFile     bool   `json:"only_list_video_file" default:"false"`
 	DownloadThread        string `json:"download_thread" default:"3" help:"1<=thread<=32"`
+	driver.DownloadSettings
 	DownloadPartSize      string `json:"download_part_size" default:"10" help:"Part size in MB, 1<=size<=64"`
 	PreloadEnabled        bool   `json:"preload_enabled" default:"false" help:"WebDAV播放时预取下一集头部(需本机代理)"`
 	PreloadMode           string `json:"preload_mode" type:"select" options:"size,duration" default:"size" help:"预取量的计算方式:size=固定大小; duration=按播放时长折算(需文件带时长元数据,取不到时自动回退到size)"`

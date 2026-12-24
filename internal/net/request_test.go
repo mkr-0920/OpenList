@@ -256,6 +256,7 @@ func newDownloadRangeClient(data []byte) (*downloadCaptureClient, *int, *[]strin
 		header := &http.Header{}
 		header.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, fin-1, len(data)))
 		return &http.Response{
+			StatusCode:    http.StatusPartialContent,
 			Body:          io.NopCloser(bytes.NewReader(bodyBytes)),
 			Header:        *header,
 			ContentLength: int64(len(bodyBytes)),
