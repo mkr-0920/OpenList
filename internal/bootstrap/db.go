@@ -3,6 +3,7 @@ package bootstrap
 import (
 	"fmt"
 	stdlog "log"
+	"os"
 	"strings"
 	"time"
 
@@ -40,7 +41,7 @@ func InitDB() {
 	var dB *gorm.DB
 	var err error
 	if flags.Dev {
-		dB, err = gorm.Open(openSQLite("file::memory:?cache=shared"), gormConfig)
+		dB, err = gorm.Open(openSQLite("file::memory:?cache=shared", false), gormConfig)
 		conf.Conf.Database.Type = "sqlite3"
 	} else {
 		database := conf.Conf.Database
@@ -50,8 +51,7 @@ func InitDB() {
 				if !(strings.HasSuffix(database.DBFile, ".db") && len(database.DBFile) > 3) {
 					log.Fatalf("db name error.")
 				}
-				dB, err = gorm.Open(openSQLite(fmt.Sprintf("%s?_journal=WAL&_vacuum=incremental",
-					database.DBFile)), gormConfig)
+				dB, err = openSQLiteFile(database.DBFile, gormConfig)
 			}
 		case "mysql":
 			{
@@ -85,4 +85,24 @@ func InitDB() {
 		log.Fatalf("failed to connect database:%s", err.Error())
 	}
 	db.Init(dB)
+}
+
+func openSQLiteFile(path string, config *gorm.Config) (*gorm.DB, error) {
+	info, err := os.Stat(path)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
+	// Choose an auto-vacuum mode only when initializing a database file.
+	newFile := err != nil || info.Size() == 0
+	return gorm.Open(openSQLite(path, newFile), config)
+}
+
+func appendSQLiteDSNParams(dsn, params string) string {
+	if !strings.Contains(dsn, "?") {
+		return dsn + "?" + params
+	}
+	if strings.HasSuffix(dsn, "?") || strings.HasSuffix(dsn, "&") {
+		return dsn + params
+	}
+	return dsn + "&" + params
 }

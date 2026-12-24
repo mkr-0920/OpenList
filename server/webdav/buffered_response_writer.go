@@ -35,7 +35,12 @@ func (w *bufferedResponseWriter) WriteToResponse(rw http.ResponseWriter) (int, e
 			h.Add(k, v)
 		}
 	}
-	rw.WriteHeader(w.statusCode)
+	if w.statusCode != 0 {
+		rw.WriteHeader(w.statusCode)
+	}
+	if len(w.data) == 0 {
+		return 0, nil
+	}
 	return rw.Write(w.data)
 }
 

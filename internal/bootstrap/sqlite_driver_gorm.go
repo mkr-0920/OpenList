@@ -7,6 +7,10 @@ import (
 	"gorm.io/gorm"
 )
 
-func openSQLite(dsn string) gorm.Dialector {
-	return sqlite.Open(dsn)
+func openSQLite(dsn string, newFile bool) gorm.Dialector {
+	params := "_busy_timeout=10000&_journal=WAL&_synchronous=NORMAL&_txlock=immediate"
+	if newFile {
+		params += "&_vacuum=incremental"
+	}
+	return sqlite.Open(appendSQLiteDSNParams(dsn, params))
 }

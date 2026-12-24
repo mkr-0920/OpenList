@@ -16,9 +16,12 @@ import (
 	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
+	"github.com/OpenListTeam/OpenList/v4/internal/db"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 	"github.com/OpenListTeam/OpenList/v4/server/common"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // Proppatch describes a property update instruction as defined in RFC 4918.
@@ -170,79 +173,47 @@ var liveProps = map[xml.Name]struct {
 // TODO(nigeltao) merge props and allprop?
 
 // Props returns the status of the properties named pnames for resource name.
-//
-// Each Propstat has a unique status and each property name will only be part
-// of one Propstat element.
-func props(ctx context.Context, ls LockSystem, fi model.Obj, pnames []xml.Name) ([]Propstat, error) {
-	//f, err := fs.OpenFile(ctx, name, os.O_RDONLY, 0)
-	//if err != nil {
-	//	return nil, err
-	//}
-	//defer f.Close()
-	//fi, err := f.Stat()
-	//if err != nil {
-	//	return nil, err
-	//}
+func props(ctx context.Context, ls LockSystem, name string, fi model.Obj, pnames []xml.Name) ([]Propstat, error) {
+	deadProps, err := getDeadProps(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	return propsWithDead(ctx, ls, fi, pnames, deadProps)
+}
+
+func propsWithDead(ctx context.Context, ls LockSystem, fi model.Obj, pnames []xml.Name, deadProps map[xml.Name]Property) ([]Propstat, error) {
 	isDir := fi.IsDir()
-
-	var deadProps map[xml.Name]Property
-	// ??? what is this for?
-	//if dph, ok := f.(DeadPropsHolder); ok {
-	//	deadProps, err = dph.DeadProps()
-	//	if err != nil {
-	//		return nil, err
-	//	}
-	//}
-
 	pstatOK := Propstat{Status: http.StatusOK}
 	pstatNotFound := Propstat{Status: http.StatusNotFound}
 	for _, pn := range pnames {
-		// If this file has dead properties, check if they contain pn.
 		if dp, ok := deadProps[pn]; ok {
 			pstatOK.Props = append(pstatOK.Props, dp)
 			continue
 		}
-		// Otherwise, it must either be a live property or we don't know it.
 		if prop := liveProps[pn]; prop.findFn != nil && (prop.dir || !isDir) {
 			innerXML, err := prop.findFn(ctx, ls, fi.GetName(), fi)
 			if err != nil {
 				return nil, err
 			}
-			pstatOK.Props = append(pstatOK.Props, Property{
-				XMLName:  pn,
-				InnerXML: []byte(innerXML),
-			})
+			pstatOK.Props = append(pstatOK.Props, Property{XMLName: pn, InnerXML: []byte(innerXML)})
 		} else {
-			pstatNotFound.Props = append(pstatNotFound.Props, Property{
-				XMLName: pn,
-			})
+			pstatNotFound.Props = append(pstatNotFound.Props, Property{XMLName: pn})
 		}
 	}
 	return makePropstats(pstatOK, pstatNotFound), nil
 }
 
 // Propnames returns the property names defined for resource name.
-func propnames(ctx context.Context, ls LockSystem, fi model.Obj) ([]xml.Name, error) {
-	//f, err := fs.OpenFile(ctx, name, os.O_RDONLY, 0)
-	//if err != nil {
-	//	return nil, err
-	//}
-	//defer f.Close()
-	//fi, err := f.Stat()
-	//if err != nil {
-	//	return nil, err
-	//}
+func propnames(ctx context.Context, name string, fi model.Obj) ([]xml.Name, error) {
+	deadProps, err := getDeadProps(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	return propertyNames(fi, deadProps), nil
+}
+
+func propertyNames(fi model.Obj, deadProps map[xml.Name]Property) []xml.Name {
 	isDir := fi.IsDir()
-
-	var deadProps map[xml.Name]Property
-	// ??? what is this for?
-	//if dph, ok := f.(DeadPropsHolder); ok {
-	//	deadProps, err = dph.DeadProps()
-	//	if err != nil {
-	//		return nil, err
-	//	}
-	//}
-
 	pnames := make([]xml.Name, 0, len(liveProps)+len(deadProps))
 	for pn, prop := range liveProps {
 		if prop.findFn != nil && (prop.dir || !isDir) {
@@ -252,23 +223,16 @@ func propnames(ctx context.Context, ls LockSystem, fi model.Obj) ([]xml.Name, er
 	for pn := range deadProps {
 		pnames = append(pnames, pn)
 	}
-	return pnames, nil
+	return pnames
 }
 
-// Allprop returns the properties defined for resource name and the properties
-// named in include.
-//
-// Note that RFC 4918 defines 'allprop' to return the DAV: properties defined
-// within the RFC plus dead properties. Other live properties should only be
-// returned if they are named in 'include'.
-//
-// See http://www.webdav.org/specs/rfc4918.html#METHOD_PROPFIND
-func allprop(ctx context.Context, ls LockSystem, fi model.Obj, include []xml.Name) ([]Propstat, error) {
-	pnames, err := propnames(ctx, ls, fi)
+// Allprop returns the properties defined for resource name and the properties named in include.
+func allprop(ctx context.Context, ls LockSystem, name string, fi model.Obj, include []xml.Name) ([]Propstat, error) {
+	deadProps, err := getDeadProps(ctx, name)
 	if err != nil {
 		return nil, err
 	}
-	// Add names from include if they are not already covered in pnames.
+	pnames := propertyNames(fi, deadProps)
 	nameset := make(map[xml.Name]bool)
 	for _, pn := range pnames {
 		nameset[pn] = true
@@ -276,13 +240,13 @@ func allprop(ctx context.Context, ls LockSystem, fi model.Obj, include []xml.Nam
 	for _, pn := range include {
 		if !nameset[pn] {
 			pnames = append(pnames, pn)
+			nameset[pn] = true
 		}
 	}
-	return props(ctx, ls, fi, pnames)
+	return propsWithDead(ctx, ls, fi, pnames, deadProps)
 }
 
-// Patch patches the properties of resource name. The return values are
-// constrained in the same manner as DeadPropsHolder.Patch.
+// Patch patches the properties of resource name.
 func patch(ctx context.Context, ls LockSystem, name string, patches []Proppatch) ([]Propstat, error) {
 	conflict := false
 loop:
@@ -314,58 +278,165 @@ loop:
 		return makePropstats(pstatForbidden, pstatFailedDep), nil
 	}
 
-	// ------------------------------------------------------------
-	//f, err := fs.OpenFile(ctx, name, os.O_RDWR, 0)
-	//if err != nil {
-	//	return nil, err
-	//}
-	//defer f.Close()
-	//if dph, ok := f.(DeadPropsHolder); ok {
-	//	ret, err := dph.Patch(patches)
-	//	if err != nil {
-	//		return nil, err
-	//	}
-	//	// http://www.webdav.org/specs/rfc4918.html#ELEMENT_propstat says that
-	//	// "The contents of the prop XML element must only list the names of
-	//	// properties to which the result in the status element applies."
-	//	for _, pstat := range ret {
-	//		for i, p := range pstat.Props {
-	//			pstat.Props[i] = Property{XMLName: p.XMLName}
-	//		}
-	//	}
-	//	return ret, nil
-	//}
-	// ------------------------------------------------------------
-
-	// The file doesn't implement the optional DeadPropsHolder interface, so
-	// all patches are forbidden.
-	pstat := Propstat{Status: http.StatusForbidden}
-	for _, patch := range patches {
-		for _, p := range patch.Props {
-			pstat.Props = append(pstat.Props, Property{XMLName: p.XMLName})
+	pstat := Propstat{Status: http.StatusOK}
+	err := withDeadPropsTransaction(ctx, func(tx *gorm.DB) error {
+		for _, patch := range patches {
+			for _, prop := range patch.Props {
+				if patch.Remove {
+					key := model.HashWebDAVPropertyKey(name, prop.XMLName.Space, prop.XMLName.Local)
+					if err := tx.Where("key_hash = ?", key).Delete(&model.WebDAVProperty{}).Error; err != nil {
+						return err
+					}
+				} else {
+					row := model.WebDAVProperty{
+						Path:      name,
+						Namespace: prop.XMLName.Space,
+						Name:      prop.XMLName.Local,
+						Lang:      prop.Lang,
+						InnerXML:  prop.InnerXML,
+					}
+					if err := tx.Clauses(clause.OnConflict{
+						Columns:   []clause.Column{{Name: "key_hash"}},
+						DoUpdates: clause.AssignmentColumns([]string{"lang", "inner_xml"}),
+					}).Create(&row).Error; err != nil {
+						return err
+					}
+				}
+				pstat.Props = append(pstat.Props, Property{XMLName: prop.XMLName})
+			}
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return []Propstat{pstat}, nil
 }
 
+func getDeadProps(ctx context.Context, path string) (map[xml.Name]Property, error) {
+	database := db.GetDb()
+	if database == nil {
+		return nil, errors.New("webdav property database is not initialized")
+	}
+	rows, err := resourceProps(database.WithContext(ctx), path, false)
+	if err != nil {
+		return nil, err
+	}
+	props := make(map[xml.Name]Property, len(rows))
+	for _, row := range rows {
+		props[xml.Name{Space: row.Namespace, Local: row.Name}] = Property{
+			XMLName:  xml.Name{Space: row.Namespace, Local: row.Name},
+			Lang:     row.Lang,
+			InnerXML: row.InnerXML,
+		}
+	}
+	return props, nil
+}
+
+func withDeadPropsTransaction(ctx context.Context, fn func(*gorm.DB) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	database := db.GetDb()
+	if database == nil {
+		return errors.New("webdav property database is not initialized")
+	}
+	// Individual queries can be canceled; the transaction must still be able
+	// to roll back on the pooled connection after the request has ended.
+	return database.WithContext(context.WithoutCancel(ctx)).Transaction(func(tx *gorm.DB) error {
+		if err := fn(tx.WithContext(ctx)); err != nil {
+			return err
+		}
+		return ctx.Err()
+	})
+}
+
 func escapeXML(s string) string {
 	for i := 0; i < len(s); i++ {
-		// As an optimization, if s contains only ASCII letters, digits or a
-		// few special characters, the escaped value is s itself and we don't
-		// need to allocate a buffer and convert between string and []byte.
 		switch c := s[i]; {
 		case c == ' ' || c == '_' ||
-			('+' <= c && c <= '9') || // Digits as well as + , - . and /
+			('+' <= c && c <= '9') ||
 			('A' <= c && c <= 'Z') ||
 			('a' <= c && c <= 'z'):
 			continue
 		}
-		// Otherwise, go through the full escaping process.
 		var buf bytes.Buffer
 		xml.EscapeText(&buf, []byte(s))
 		return buf.String()
 	}
 	return s
+}
+
+var escapePropertyLike = strings.NewReplacer("!", "!!", "%", "!%", "_", "!_")
+
+func resourceProps(tx *gorm.DB, path string, descendants bool) ([]model.WebDAVProperty, error) {
+	var rows []model.WebDAVProperty
+	prefix := strings.TrimSuffix(path, "/") + "/"
+	query := tx.Where("path = ?", path)
+	if descendants {
+		query = query.Or("path LIKE ? ESCAPE '!'", escapePropertyLike.Replace(prefix)+"%")
+	}
+	if err := query.Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	// SQL collations and LIKE may match paths of a different case. WebDAV
+	// stores properties by their exact resource path, including case.
+	exact := rows[:0]
+	for _, row := range rows {
+		if row.Path == path || (descendants && strings.HasPrefix(row.Path, prefix)) {
+			exact = append(exact, row)
+		}
+	}
+	return exact, nil
+}
+
+func deleteDeadProps(tx *gorm.DB, path string) error {
+	rows, err := resourceProps(tx, path, true)
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		if err := tx.Delete(&row).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func removeResourceWithDeadProps(ctx context.Context, path string, remove func() error) (removeErr, transactionErr error) {
+	transactionErr = withDeadPropsTransaction(ctx, func(tx *gorm.DB) error {
+		if err := deleteDeadProps(tx, path); err != nil {
+			return err
+		}
+		removeErr = remove()
+		return removeErr
+	})
+	return removeErr, transactionErr
+}
+
+func transferDeadProps(tx *gorm.DB, src, dst string, descendants, move bool) error {
+	rows, err := resourceProps(tx, src, descendants)
+	if err != nil {
+		return err
+	}
+	if err := deleteDeadProps(tx, dst); err != nil {
+		return err
+	}
+	for _, row := range rows {
+		newPath := dst + strings.TrimPrefix(row.Path, src)
+		copy := row
+		copy.ID = 0
+		copy.Path = newPath
+		if err := tx.Create(&copy).Error; err != nil {
+			return err
+		}
+		if move {
+			if err := tx.Delete(&row).Error; err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func findResourceType(ctx context.Context, ls LockSystem, name string, fi model.Obj) (string, error) {
@@ -482,6 +553,10 @@ func findSupportedLock(ctx context.Context, ls LockSystem, name string, fi model
 	return `` +
 		`<D:lockentry xmlns:D="DAV:">` +
 		`<D:lockscope><D:exclusive/></D:lockscope>` +
+		`<D:locktype><D:write/></D:locktype>` +
+		`</D:lockentry>` +
+		`<D:lockentry xmlns:D="DAV:">` +
+		`<D:lockscope><D:shared/></D:lockscope>` +
 		`<D:locktype><D:write/></D:locktype>` +
 		`</D:lockentry>`, nil
 }

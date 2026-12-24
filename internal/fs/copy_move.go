@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
+	"github.com/OpenListTeam/OpenList/v4/internal/driver"
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
 	"github.com/OpenListTeam/OpenList/v4/internal/op"
@@ -15,7 +16,9 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/task_group"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 	"github.com/OpenListTeam/tache"
+	"github.com/google/uuid"
 	"github.com/pkg/errors"
+	log "github.com/sirupsen/logrus"
 )
 
 type taskType uint8
@@ -99,7 +102,60 @@ func (t *FileTransferTask) SetRetry(retry int, maxRetry int) {
 	}
 }
 
-func transfer(ctx context.Context, taskType taskType, srcObjPath, dstDirPath string, skipHook ...bool) (task.TaskExtensionInfo, error) {
+func supportsNamedNativeCopy(storage driver.Driver) bool {
+	_, hasMkdir := storage.(driver.Mkdir)
+	if !hasMkdir {
+		_, hasMkdir = storage.(driver.MkdirResult)
+	}
+	_, hasCopy := storage.(driver.Copy)
+	if !hasCopy {
+		_, hasCopy = storage.(driver.CopyResult)
+	}
+	_, hasMove := storage.(driver.Move)
+	if !hasMove {
+		_, hasMove = storage.(driver.MoveResult)
+	}
+	_, hasRename := storage.(driver.Rename)
+	if !hasRename {
+		_, hasRename = storage.(driver.RenameResult)
+	}
+	_, hasRemove := storage.(driver.Remove)
+	return hasMkdir && hasCopy && hasMove && hasRename && hasRemove
+}
+
+func copyNamedInStorage(ctx context.Context, storage driver.Driver, srcPath, dstDirPath, dstName string) error {
+	stageDirPath := stdpath.Join(dstDirPath, ".openlist-copy-"+uuid.NewString())
+	stageCtx := context.WithValue(ctx, conf.SkipHookKey, struct{}{})
+	if err := op.MakeDir(stageCtx, storage, stageDirPath); err != nil {
+		return errors.WithMessage(err, "failed create copy staging directory")
+	}
+	defer func() {
+		if err := op.Remove(context.WithoutCancel(stageCtx), storage, stageDirPath); err != nil {
+			log.WithError(err).Warnf("copy staging directory remains and requires cleanup: %s", stageDirPath)
+		}
+	}()
+
+	if err := op.Copy(stageCtx, storage, srcPath, stageDirPath); err != nil {
+		return errors.WithMessage(err, "failed copy object into staging directory")
+	}
+	srcName := stdpath.Base(srcPath)
+	stageObjPath := stdpath.Join(stageDirPath, srcName)
+	if srcName != dstName {
+		if err := op.Rename(stageCtx, storage, stageObjPath, dstName); err != nil {
+			return errors.WithMessage(err, "failed rename object in staging directory")
+		}
+		stageObjPath = stdpath.Join(stageDirPath, dstName)
+	}
+	// Staging operations suppress hooks so intermediate paths stay invisible.
+	// The final move intentionally uses the caller context to publish the target
+	// and trigger the normal cache/update hooks exactly once.
+	if err := op.Move(ctx, storage, stageObjPath, dstDirPath); err != nil {
+		return errors.WithMessage(err, "failed move copied object from staging directory")
+	}
+	return nil
+}
+
+func transfer(ctx context.Context, taskType taskType, srcObjPath, dstDirPath, dstName string, skipHook ...bool) (task.TaskExtensionInfo, error) {
 	srcStorage, srcObjActualPath, err := op.GetStorageAndActualPath(srcObjPath)
 	if err != nil {
 		return nil, errors.WithMessage(err, "failed get src storage")
@@ -114,9 +170,18 @@ func transfer(ctx context.Context, taskType taskType, srcObjPath, dstDirPath str
 			ctx = context.WithValue(ctx, conf.SkipHookKey, struct{}{})
 		}
 		if taskType == copy || taskType == merge {
-			err = op.Copy(ctx, srcStorage, srcObjActualPath, dstDirActualPath)
-			if !errors.Is(err, errs.NotImplement) && !errors.Is(err, errs.NotSupport) {
-				return nil, err
+			if dstName != "" {
+				if supportsNamedNativeCopy(srcStorage) {
+					err = copyNamedInStorage(ctx, srcStorage, srcObjActualPath, dstDirActualPath, dstName)
+					if !errors.Is(err, errs.NotImplement) && !errors.Is(err, errs.NotSupport) {
+						return nil, err
+					}
+				}
+			} else {
+				err = op.Copy(ctx, srcStorage, srcObjActualPath, dstDirActualPath)
+				if !errors.Is(err, errs.NotImplement) && !errors.Is(err, errs.NotSupport) {
+					return nil, err
+				}
 			}
 		} else {
 			err = op.Move(ctx, srcStorage, srcObjActualPath, dstDirActualPath)
@@ -126,13 +191,15 @@ func transfer(ctx context.Context, taskType taskType, srcObjPath, dstDirPath str
 		}
 	}
 
-	// not in the same storage
+	// Use the transfer path when native copy cannot preserve the destination
+	// name or the source and destination storages differ.
 	t := &FileTransferTask{
 		TaskData: TaskData{
 			SrcStorage:    srcStorage,
 			DstStorage:    dstStorage,
 			SrcActualPath: srcObjActualPath,
 			DstActualPath: dstDirActualPath,
+			DstName:       dstName,
 			SrcStorageMp:  srcStorage.GetStorage().MountPath,
 			DstStorageMp:  dstStorage.GetStorage().MountPath,
 		},
@@ -140,8 +207,13 @@ func transfer(ctx context.Context, taskType taskType, srcObjPath, dstDirPath str
 	}
 
 	t.groupID = stdpath.Join(t.DstStorageMp, t.DstActualPath)
-	task_group.TransferCoordinator.AddTask(t.groupID, nil)
 	if ctx.Value(conf.NoTaskKey) != nil {
+		hook := ctx.Value(conf.SkipHookKey) == nil
+		if hook {
+			task_group.TransferCoordinator.AddTask(t.groupID, nil)
+		} else {
+			t.groupID = ""
+		}
 		var callback func(nextTask *FileTransferTask) error
 		hasSuccess := false
 		callback = func(nextTask *FileTransferTask) error {
@@ -157,13 +229,19 @@ func transfer(ctx context.Context, taskType taskType, srcObjPath, dstDirPath str
 		if err == nil {
 			hasSuccess = true
 		}
-		if taskType == move {
-			task_group.TransferCoordinator.AppendPayload(t.groupID, task_group.SrcPathToRemove(srcObjPath))
+		if err == nil && taskType == move {
+			// A synchronous MOVE has to remove the source before it can
+			// report completion. The task coordinator only does that later
+			// and cannot report the outcome to this caller.
+			err = op.Remove(ctx, srcStorage, srcObjActualPath)
 		}
-		task_group.TransferCoordinator.Done(context.WithoutCancel(ctx), t.groupID, hasSuccess)
+		if hook {
+			task_group.TransferCoordinator.Done(context.WithoutCancel(ctx), t.groupID, hasSuccess)
+		}
 		return nil, err
 	}
 
+	task_group.TransferCoordinator.AddTask(t.groupID, nil)
 	t.Creator, _ = ctx.Value(conf.UserKey).(*model.User)
 	t.ApiUrl = conf.GetApiUrl(ctx)
 	if taskType == copy || taskType == merge {
@@ -188,9 +266,19 @@ func (t *FileTransferTask) RunWithNextTaskCallback(f func(nextTask *FileTransfer
 		if err != nil {
 			return errors.WithMessagef(err, "failed list src [%s] objs", t.SrcActualPath)
 		}
-		dstActualPath := stdpath.Join(t.DstActualPath, srcObj.GetName())
-		task_group.TransferCoordinator.AppendPayload(t.groupID, task_group.DstPathToHook(dstActualPath))
-
+		dstName := srcObj.GetName()
+		if t.DstName != "" {
+			dstName = t.DstName
+		}
+		dstActualPath := stdpath.Join(t.DstActualPath, dstName)
+		if t.DstName != "" || t.Ctx().Value(conf.NoTaskKey) != nil {
+			if err := op.MakeDir(t.Ctx(), t.DstStorage, dstActualPath); err != nil {
+				return errors.WithMessagef(err, "failed create dst dir [%s]", dstActualPath)
+			}
+		}
+		if t.groupID != "" {
+			task_group.TransferCoordinator.AppendPayload(t.groupID, task_group.DstPathToHook(dstActualPath))
+		}
 		existedObjs := make(map[string]bool)
 		if t.TaskType == merge {
 			dstObjs, err := op.List(t.Ctx(), t.DstStorage, dstActualPath, model.ListArgs{})
@@ -249,8 +337,12 @@ func (t *FileTransferTask) RunWithNextTaskCallback(f func(nextTask *FileTransfer
 		return errors.WithMessagef(err, "failed get [%s] link", t.SrcActualPath)
 	}
 	// any link provided is seekable
+	streamObj := srcObj
+	if t.DstName != "" {
+		streamObj = &model.ObjWrapName{Name: t.DstName, Obj: srcObj}
+	}
 	ss, err := stream.NewSeekableStream(&stream.FileStream{
-		Obj: srcObj,
+		Obj: streamObj,
 		Ctx: t.Ctx(),
 	}, link)
 	if err != nil {

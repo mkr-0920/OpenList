@@ -294,6 +294,39 @@ func MustSaveDriverStorage(driver driver.Driver) {
 	}
 }
 
+const (
+	storageSaveAttempts  = 5
+	storageSaveBaseDelay = 200 * time.Millisecond
+)
+
+func isSQLiteBusy(err error) bool {
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "database is locked") ||
+		strings.Contains(msg, "sqlite_busy") ||
+		strings.Contains(msg, "database table is locked")
+}
+
+func updateStorageWithRetry(storage *model.Storage) error {
+	// Rotating credentials can invalidate the previous persisted token as soon
+	// as a new one is issued. Retry a transient SQLite lock before giving up.
+	var err error
+	delay := storageSaveBaseDelay
+	for attempt := 0; attempt < storageSaveAttempts; attempt++ {
+		err = db.UpdateStorage(storage)
+		if err == nil {
+			return nil
+		}
+		if db.GetDb().Dialector.Name() != "sqlite" || !isSQLiteBusy(err) {
+			return err
+		}
+		if attempt < storageSaveAttempts-1 {
+			time.Sleep(delay)
+			delay *= 2
+		}
+	}
+	return err
+}
+
 func saveDriverStorage(driver driver.Driver) error {
 	storage := driver.GetStorage()
 	addition := driver.GetAddition()
@@ -302,7 +335,7 @@ func saveDriverStorage(driver driver.Driver) error {
 		return errors.Wrap(err, "error while marshal addition")
 	}
 	storage.Addition = str
-	err = db.UpdateStorage(storage)
+	err = updateStorageWithRetry(storage)
 	if err != nil {
 		return errors.WithMessage(err, "failed update storage in database")
 	}
