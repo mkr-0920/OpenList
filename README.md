@@ -115,6 +115,18 @@ Thank you for your support and understanding of the OpenList project.
 - [x] Multi-thread downloading acceleration (Support 32/64 threads for 189cloud, fix Blu-ray playback lag)
 - [x] Deep integration for Mobile (Android/iOS), support multi-thread stream acceleration on phone
 
+## Playback and transfer scheduling
+
+OpenList can serve stable WebDAV media through its native proxy with multi-threaded range downloads. Select the local proxy policy for Quark, UC, or 189CloudPC when you need the server-side scheduler; a 302 redirect bypasses it.
+
+The adaptive scheduler can change concurrency and part size from measured throughput and response latency, protect playback during seeks, and prioritize playback over ordinary downloads and next-episode preloads. Fixed-thread and single-connection modes remain available.
+
+The Web management page **Multi-thread Transfer Monitor** shows active origin transfers, part sizes, retries, cache counters, and playback sessions. The custom Android build exposes the same monitor under **OpenList → Multi-thread Transfer Monitor**.
+
+Playback-aware clients can create a session through `/api/playback/start, send heartbeats with position and buffered seconds, and attach the returned session ID as X-OpenList-Playback on the matching WebDAV request. Range cache reuse is limited to authenticated users, stable file versions, and native proxy requests.
+
+See `README_cn.md` for the detailed Chinese configuration and API examples.
+
 ## Document
 
 - 📘 [Global Site](https://doc.oplist.org)
